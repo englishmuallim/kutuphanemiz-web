@@ -2063,7 +2063,8 @@ exports.kitapAl = async (req, res) => {
             transactionId: trans.id,
             bookName: book.book_name,
             bookPageCount: book.page_count || null,
-            trackReadingStatus: settings.track_reading_status === true
+            trackReadingStatus: settings.track_reading_status === true,
+            readingAllowPartial: settings.reading_status_allow_partial !== false
         });
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
 };
@@ -2752,6 +2753,12 @@ exports.setReadingStatus = async (req, res) => {
 
         if (!['read', 'partially_read', 'not_read', 'clear'].includes(readingStatus)) {
             return res.json({ status: 'error', message: 'Geçersiz okuma durumu.' });
+        }
+
+        // Alt ayar: yalnızca tam olarak false ise "Kısmen okudum" kapalı (yönetici dahil herkes için).
+        // Sayfa/kayıt doğrulamasından ÖNCE reddedilir. Eski "kısmen" kayıtlara dokunulmaz.
+        if (readingStatus === 'partially_read' && auth.settings.reading_status_allow_partial === false) {
+            return res.json({ status: 'error', message: 'Bu okulda \'Kısmen okudum\' seçeneği kapalı.' });
         }
 
         const { data: trans } = await supabase.from('transactions')

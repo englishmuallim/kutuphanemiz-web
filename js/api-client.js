@@ -44,6 +44,12 @@ window.__ktMagicPending = !!__ktMagicTicket;
 // kolayca okunabilecek bir global değişkende tekrar tutup sızıntıyı büyütmemek için.
 let requirePhotoConfirmEnabled = true;
 
+// YENİ: kt_settings.reading_status_allow_partial önbelleği (yönetici düzeltme penceresi için).
+// Tanımsız = AÇIK; yalnızca tam olarak false ise kapalı. loadSettings ve ayar kaydında güncellenir;
+// iade akışında ise kitapAl cevabındaki readingAllowPartial değeri kullanılır. Gerçek zorlama
+// sunucuda (setReadingStatus) yapılır, bu değer yalnızca düğmeyi göstermek/gizlemek içindir.
+let readingAllowPartialEnabled = true;
+
 async function loadClasses() {
     try {
         const res = await fetch('/api/getClasses', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...ktAuthFields() }) });
@@ -719,7 +725,7 @@ async function runLendingPhotoConfirmation(data) {
 // hiç geçmediği için ikincil düğme hiç render edilmez — pencere yalnızca Okudum/Kısmen
 // okudum/Okumadım ile kapanabilir (Enter/Esc/dışarı tıklama zaten kapalı, kapatma X'i de yok).
 async function showReadingStatusChoice(bookName, hasPages, options = {}) {
-    const { showClearOption = false, currentStatusLabel = null, showSkipOption = false, skipLabel = 'Vazgeç' } = options;
+    const { showClearOption = false, currentStatusLabel = null, showSkipOption = false, skipLabel = 'Vazgeç', allowPartial = true } = options;
     let chosen = null;
     await Swal.fire({
         title: 'Okuma Durumu',
@@ -729,7 +735,7 @@ async function showReadingStatusChoice(bookName, hasPages, options = {}) {
             <div style="color:#6b7280; font-size:0.85rem; margin-bottom:12px;">Öğrenci bu kitabı okudu mu?</div>
             <div id="rs-buttons" style="display:flex; flex-direction:column; gap:10px;">
                 <button type="button" id="rs-btn-read" style="padding:14px; border-radius:10px; border:none; background:#10b981; color:#fff; font-weight:bold; font-size:1rem; cursor:pointer;">Okudum</button>
-                ${hasPages ? `<button type="button" id="rs-btn-partial" style="padding:14px; border-radius:10px; border:none; background:#f59e0b; color:#fff; font-weight:bold; font-size:1rem; cursor:pointer;">Kısmen okudum</button>` : ''}
+                ${(hasPages && allowPartial) ? `<button type="button" id="rs-btn-partial" style="padding:14px; border-radius:10px; border:none; background:#f59e0b; color:#fff; font-weight:bold; font-size:1rem; cursor:pointer;">Kısmen okudum</button>` : ''}
                 <button type="button" id="rs-btn-notread" style="padding:14px; border-radius:10px; border:none; background:#ef4444; color:#fff; font-weight:bold; font-size:1rem; cursor:pointer;">Okumadım</button>
                 ${showClearOption ? `<button type="button" id="rs-btn-clear" style="padding:12px; border-radius:10px; border:1px solid #d1d5db; background:#f3f4f6; color:#374151; font-weight:bold; font-size:0.9rem; cursor:pointer;">Durumu Temizle</button>` : ''}
                 ${showSkipOption ? `<button type="button" id="rs-btn-skip" style="padding:10px; border-radius:10px; border:1px solid #d1d5db; background:#fff; color:#6b7280; font-weight:bold; font-size:0.85rem; cursor:pointer; margin-top:4px;">${skipLabel}</button>` : ''}
@@ -844,7 +850,8 @@ async function editReadingStatusForHistoryRow(transactionId, bookName, bookPageC
             showClearOption: true,
             currentStatusLabel: readingStatusLabel(currentStatus, currentPagesRead),
             showSkipOption: true,
-            skipLabel: 'Vazgeç'
+            skipLabel: 'Vazgeç',
+            allowPartial: readingAllowPartialEnabled
         });
         if (!choice || choice === 'skip') break;
 
@@ -868,12 +875,12 @@ async function editReadingStatusForHistoryRow(transactionId, bookName, bookPageC
     }
 }
 
-async function promptReadingStatus(transactionId, bookName, bookPageCount) {
+async function promptReadingStatus(transactionId, bookName, bookPageCount, allowPartial = true) {
     const hasPages = !!bookPageCount && bookPageCount > 0;
 
     // "Kısmen okudum" seçildiğinde sayfa girişinden "Geri" ile ana seçime dönülebilsin diye döngü
     while (true) {
-        const choice = await showReadingStatusChoice(bookName, hasPages);
+        const choice = await showReadingStatusChoice(bookName, hasPages, { allowPartial });
         if (!choice || choice === 'skip') return;
 
         if (choice === 'read' || choice === 'not_read') {
@@ -964,7 +971,9 @@ async function islemYap(actionType) {
                 }
             } else if (actionType === 'kitapAl' && result.trackReadingStatus) {
                 // YENİ: İade geri alınmadıysa ve ayar açıksa, okuma durumu sorulur (iadeyi engellemez)
-                await promptReadingStatus(result.transactionId, result.bookName, result.bookPageCount);
+                // Önbelleği de güncel tut (yönetici düzeltme penceresi aynı bilgiyi kullanır)
+                readingAllowPartialEnabled = (result.readingAllowPartial !== false);
+                await promptReadingStatus(result.transactionId, result.bookName, result.bookPageCount, readingAllowPartialEnabled);
             }
             if (document.getElementById("verBarkod")) document.getElementById("verBarkod").value = "";
             if (document.getElementById("alBarkod")) document.getElementById("alBarkod").value = "";
@@ -1783,6 +1792,24 @@ async function loadBookSuggestions(query) {
 
 
 
+// YENİ: ana "okuma durumu" kutusu kapalıyken alt kutu pasif ve soluk görünür (değeri korunur).
+function syncReadingAllowPartialState() {
+    const mainEl = document.getElementById("setting_track_reading_status");
+    const subEl = document.getElementById("setting_reading_allow_partial");
+    const wrapEl = document.getElementById("setting_reading_allow_partial_wrap");
+    if (!mainEl || !subEl) return;
+    const on = mainEl.checked;
+    subEl.disabled = !on;
+    if (wrapEl) {
+        wrapEl.style.opacity = on ? '1' : '0.5';
+        wrapEl.style.cursor = on ? 'pointer' : 'not-allowed';
+    }
+}
+document.addEventListener('DOMContentLoaded', () => {
+    const mainEl = document.getElementById("setting_track_reading_status");
+    if (mainEl) mainEl.addEventListener('change', syncReadingAllowPartialState);
+});
+
 async function loadSettings() {
     try {
         const response = await fetch('/api/getSettings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...ktAuthFields() }) });
@@ -1839,6 +1866,12 @@ async function loadSettings() {
             // YENİ: track_reading_status — alan tanımsızsa varsayılan KAPALI kabul edilir
             const trackReadingStatusEl = document.getElementById("setting_track_reading_status");
             if (trackReadingStatusEl) trackReadingStatusEl.checked = (s.track_reading_status === true);
+
+            // YENİ: reading_status_allow_partial — alan tanımsızsa varsayılan AÇIK; yalnızca === false kapalı
+            readingAllowPartialEnabled = (s.reading_status_allow_partial !== false);
+            const readingAllowPartialEl = document.getElementById("setting_reading_allow_partial");
+            if (readingAllowPartialEl) readingAllowPartialEl.checked = readingAllowPartialEnabled;
+            syncReadingAllowPartialState();
 
             document.getElementById("setting_staff_pass_mode").value = s.staff_pass_mode || 'fixed';
             if (s.staff_pass_mode === 'fixed') {
@@ -2078,7 +2111,9 @@ async function saveSettings(type) {
             lib_close_time: document.getElementById("setting_lib_close_time").value || null,
             allow_lending_to_archived: document.getElementById("setting_allow_lending_to_archived").checked,
             require_photo_confirm: document.getElementById("setting_require_photo_confirm").checked,
-            track_reading_status: document.getElementById("setting_track_reading_status").checked
+            track_reading_status: document.getElementById("setting_track_reading_status").checked,
+            // Ana ayar kapalı olsa da alt tercih korunur (pasif kutunun değeri yine gönderilir)
+            reading_status_allow_partial: document.getElementById("setting_reading_allow_partial").checked
         };
     } else if (type === 'staff') {
         const mode = document.getElementById("setting_staff_pass_mode").value;
@@ -2142,7 +2177,10 @@ async function saveSettings(type) {
             } else {
                 // YENİ: require_photo_confirm önbelleğini bu oturum için anında güncelle
                 // (sunucu tarafı zaten güncel; yeniden giriş yapılmadan bu sekmede de etkili olsun)
-                if (type === 'general') requirePhotoConfirmEnabled = settingsPayload.require_photo_confirm;
+                if (type === 'general') {
+                    requirePhotoConfirmEnabled = settingsPayload.require_photo_confirm;
+                    readingAllowPartialEnabled = (settingsPayload.reading_status_allow_partial !== false);
+                }
 
                 // YENİ: Genel ayarlar kaydedildikten sonra, bekleyen bir logo seçimi varsa onu da yükle
                 const logoOk = type === 'general' ? await uploadPendingLogo() : true;
