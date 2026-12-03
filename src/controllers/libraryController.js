@@ -2309,6 +2309,261 @@ exports.updateStudentDetailed = async (req, res) => {
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
 };
 
+// ==========================================
+// 🏫 OKUL DIŞI KİTAPLAR (external_books) — Kütüphanemiz yazar, Deneliz okur
+// ==========================================
+// Envantere / ödünç-iade akışına girmez. Her kayıt TAM kitap ve TAM sayfa sayılır; okuma durumu
+// (beyan) ayarından bağımsızdır ve computeReadPages'ten GEÇMEZ. Yazma uçları yalnızca yönetici.
+const EXTERNAL_BOOK_MAX_PAGES = 2000; // sunucu sınırı (veritabanı güvenlik ağı 5000)
+const EXTERNAL_BOOK_COLUMNS = 'id, student_id, book_name, author, category, page_count, read_date, admin_note, created_by_name, created_at, updated_at';
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isValidIsoDate(value) {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const d = new Date(`${value}T00:00:00Z`);
+    return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+}
+
+/** "2026-12-02" → "2.12.2026" (sunucu saat diliminden etkilenmeden). */
+function formatIsoDateTr(value) {
+    if (!isValidIsoDate(value)) return '';
+    const [y, m, d] = value.split('-').map(Number);
+    return new Date(y, m - 1, d).toLocaleDateString('tr-TR');
+}
+
+/** getReport'taki ay/dönem filtresiyle BİREBİR aynı kural (tek yerde). true = kayıt filtreden geçer. */
+function matchesMonthFilter(monthStr, filterMonth) {
+    if (!filterMonth || filterMonth === 'ALL') return true;
+    const fMonthStr = String(filterMonth).trim().toUpperCase();
+    if (fMonthStr === 'TERM1') {
+        return !!monthStr && ['07', '08', '09', '10', '11', '12', '01'].includes(monthStr);
+    }
+    if (fMonthStr === 'TERM2') {
+        return !!monthStr && ['02', '03', '04', '05', '06'].includes(monthStr);
+    }
+    const targetMonth = String(filterMonth).trim().padStart(2, '0');
+    return monthStr === targetMonth;
+}
+
+/** Sayfalı (1000'lik range döngüsü) okuma — 1000 satır sınırına takılmaz. */
+async function fetchExternalBooks(schoolId, opts = {}) {
+    const { studentId = null, startDate = null, endDate = null, filterGrade = null, filterClass = null, select = EXTERNAL_BOOK_COLUMNS } = opts;
+    const PAGE_SIZE = 1000;
+    const all = [];
+    let from = 0;
+    while (true) {
+        let q = supabase.from('external_books').select(select).eq('school_id', schoolId);
+        if (studentId) q = q.eq('student_id', studentId);
+        if (startDate) q = q.gte('read_date', startDate);
+        if (endDate) q = q.lte('read_date', endDate);
+        if (filterGrade && filterGrade !== 'ALL') q = q.eq('students.grade', filterGrade);
+        if (filterClass && filterClass !== 'ALL') q = q.eq('students.class_name', filterClass);
+        q = q.order('read_date', { ascending: false }).order('id', { ascending: true }).range(from, from + PAGE_SIZE - 1);
+        const { data, error } = await q;
+        if (error) throw error;
+        if (!data || data.length === 0) break;
+        all.push(...data);
+        if (data.length < PAGE_SIZE) break;
+        from += PAGE_SIZE;
+    }
+    return all;
+}
+
+/** Yalnızca yönetici. Başarısızsa yanıtı kendisi yazar ve null döner. */
+async function requireExternalBookAdmin(req, res) {
+    const { schoolCode, schoolPass } = req.body || {};
+    const auth = await getSchoolAuth(schoolCode, schoolPass);
+    if (!auth) { res.status(401).json({ status: 'error', message: 'Yetkisiz' }); return null; }
+    if (!exports.isAdmin(auth)) {
+        res.json({ status: 'error', message: 'Bu işlem için yönetici yetkisi gereklidir.' });
+        return null;
+    }
+    return auth;
+}
+
+function optionalText(value, label, maxLen) {
+    if (value === undefined || value === null || value === '') return { value: null };
+    if (typeof value !== 'string') return { error: `${label} geçersiz.` };
+    const t = value.trim();
+    if (!t) return { value: null };
+    if (t.length > maxLen) return { error: `${label} en fazla ${maxLen} karakter olabilir.` };
+    return { value: t };
+}
+
+/** Gövdeden gelen alanları doğrular/temizler. { error } ya da { value } döner. */
+function validateExternalBookInput(body, { today, minDate }) {
+    if (typeof body.bookName !== 'string') return { error: 'Kitap adı zorunludur.' };
+    const bookName = body.bookName.trim();
+    if (!bookName) return { error: 'Kitap adı zorunludur.' };
+    if (bookName.length > 200) return { error: 'Kitap adı en fazla 200 karakter olabilir.' };
+
+    const author = optionalText(body.author, 'Yazar', 100);
+    if (author.error) return author;
+    const category = optionalText(body.category, 'Tür', 60);
+    if (category.error) return category;
+    const adminNote = optionalText(body.adminNote, 'Not', 500);
+    if (adminNote.error) return adminNote;
+
+    let pageCount;
+    if (typeof body.pageCount === 'number') pageCount = body.pageCount;
+    else if (typeof body.pageCount === 'string' && /^\d{1,5}$/.test(body.pageCount.trim())) pageCount = Number(body.pageCount.trim());
+    else return { error: `Sayfa sayısı 1 ile ${EXTERNAL_BOOK_MAX_PAGES} arasında bir tam sayı olmalı.` };
+    if (!Number.isInteger(pageCount) || pageCount < 1 || pageCount > EXTERNAL_BOOK_MAX_PAGES) {
+        return { error: `Sayfa sayısı 1 ile ${EXTERNAL_BOOK_MAX_PAGES} arasında olmalı.` };
+    }
+
+    const readDate = body.readDate;
+    if (!isValidIsoDate(readDate)) return { error: 'Okuma tarihi geçerli bir tarih olmalı.' };
+    if (readDate > today) return { error: 'Okuma tarihi gelecekte olamaz.' };
+    if (readDate < minDate) return { error: `Okuma tarihi aktif eğitim yılının başından (${formatIsoDateTr(minDate)}) eski olamaz.` };
+
+    return { value: { book_name: bookName, author: author.value, category: category.value, page_count: pageCount, read_date: readDate, admin_note: adminNote.value } };
+}
+
+async function getActiveAcademicYearStart(schoolId) {
+    const { data, error } = await supabase.from('schools').select('active_academic_year').eq('id', schoolId).single();
+    if (error) throw error;
+    return getAcademicYearDates(data?.active_academic_year || null).startDate;
+}
+
+/** Aynı öğrenci + normalize kitap adı + read_date'in aynı yıl-ayı. */
+async function findExternalDuplicate(schoolId, studentId, bookName, readDate, excludeId = null) {
+    const [y, m] = readDate.split('-').map(Number);
+    const first = `${readDate.slice(0, 7)}-01`;
+    const last = `${readDate.slice(0, 7)}-${String(new Date(Date.UTC(y, m, 0)).getUTCDate()).padStart(2, '0')}`;
+    const { data, error } = await supabase.from('external_books')
+        .select('id, book_name')
+        .eq('school_id', schoolId).eq('student_id', studentId)
+        .gte('read_date', first).lte('read_date', last);
+    if (error) throw error;
+    const key = normalizeTurkishText(bookName);
+    return (data || []).find(r => r.id !== excludeId && normalizeTurkishText(r.book_name) === key) || null;
+}
+
+const DUPLICATE_WARNING_MESSAGE = 'Bu öğrenci için aynı ayda aynı adlı bir okul dışı kitap zaten kayıtlı. Yine de eklemek/kaydetmek istiyor musunuz?';
+
+exports.addExternalBook = async (req, res) => {
+    try {
+        const auth = await requireExternalBookAdmin(req, res);
+        if (!auth) return;
+
+        const studentNo = typeof req.body.studentNo === 'string' ? req.body.studentNo.trim() : '';
+        if (!studentNo) return res.json({ status: 'error', message: 'Öğrenci numarası eksik.' });
+
+        // Aynı okulda olma garantisi sunucuda: öğrenci yalnızca bu okulun (school_id) kaydı olabilir.
+        const { data: student, error: studentError } = await supabase.from('students')
+            .select('id').eq('school_id', auth.id).eq('student_no', studentNo).maybeSingle();
+        if (studentError) throw studentError;
+        if (!student) return res.json({ status: 'error', message: 'Öğrenci bulunamadı.' });
+
+        const minDate = await getActiveAcademicYearStart(auth.id);
+        const checked = validateExternalBookInput(req.body, { today: todayIstanbul(), minDate });
+        if (checked.error) return res.json({ status: 'error', message: checked.error });
+        const row = checked.value;
+
+        if (req.body.confirmDuplicate !== true) {
+            const dup = await findExternalDuplicate(auth.id, student.id, row.book_name, row.read_date);
+            if (dup) return res.json({ status: 'duplicate_warning', message: DUPLICATE_WARNING_MESSAGE });
+        }
+
+        // created_by_name istekten ASLA alınmaz; yalnızca doğrulanmış biletteki uid'den okunur.
+        let createdByName = null;
+        if (auth.uid) {
+            const { data: u, error: uError } = await supabase.from('users').select('full_name').eq('id', auth.uid).maybeSingle();
+            if (uError) throw uError;
+            createdByName = u?.full_name || null;
+        }
+
+        const { error } = await supabase.from('external_books').insert([{
+            ...row, school_id: auth.id, student_id: student.id,
+            created_by: auth.uid || null, created_by_name: createdByName
+        }]);
+        if (error) throw error;
+
+        res.json({ status: 'success', message: 'Okul dışı kitap eklendi.' });
+    } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
+};
+
+exports.updateExternalBook = async (req, res) => {
+    try {
+        const auth = await requireExternalBookAdmin(req, res);
+        if (!auth) return;
+
+        const id = req.body.id;
+        if (typeof id !== 'string' || !UUID_RE.test(id)) return res.json({ status: 'error', message: 'Kayıt kimliği geçersiz.' });
+
+        const { data: existing, error: findError } = await supabase.from('external_books')
+            .select('id, student_id').eq('id', id).eq('school_id', auth.id).maybeSingle();
+        if (findError) throw findError;
+        if (!existing) return res.json({ status: 'error', message: 'Kayıt bulunamadı.' });
+
+        const minDate = await getActiveAcademicYearStart(auth.id);
+        const checked = validateExternalBookInput(req.body, { today: todayIstanbul(), minDate });
+        if (checked.error) return res.json({ status: 'error', message: checked.error });
+        const row = checked.value;
+
+        if (req.body.confirmDuplicate !== true) {
+            const dup = await findExternalDuplicate(auth.id, existing.student_id, row.book_name, row.read_date, existing.id);
+            if (dup) return res.json({ status: 'duplicate_warning', message: DUPLICATE_WARNING_MESSAGE });
+        }
+
+        const { data: updated, error } = await supabase.from('external_books')
+            .update({ ...row, updated_by: auth.uid || null, updated_at: new Date().toISOString() })
+            .eq('id', existing.id).eq('school_id', auth.id).select('id');
+        if (error) throw error;
+        if (!updated || updated.length === 0) return res.json({ status: 'error', message: 'Kayıt bulunamadı.' });
+
+        res.json({ status: 'success', message: 'Okul dışı kitap güncellendi.' });
+    } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
+};
+
+exports.deleteExternalBook = async (req, res) => {
+    try {
+        const auth = await requireExternalBookAdmin(req, res);
+        if (!auth) return;
+
+        const id = req.body.id;
+        if (typeof id !== 'string' || !UUID_RE.test(id)) return res.json({ status: 'error', message: 'Kayıt kimliği geçersiz.' });
+
+        const { data: deleted, error } = await supabase.from('external_books')
+            .delete().eq('id', id).eq('school_id', auth.id).select('id');
+        if (error) throw error;
+        if (!deleted || deleted.length === 0) return res.json({ status: 'error', message: 'Kayıt bulunamadı.' });
+
+        res.json({ status: 'success', message: 'Okul dışı kitap silindi.' });
+    } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
+};
+
+// Tür önerileri: okulun books.category DISTINCT listesi (serbest yazıma da izin verilir).
+exports.getExternalBookCategories = async (req, res) => {
+    try {
+        const auth = await requireExternalBookAdmin(req, res);
+        if (!auth) return;
+
+        const PAGE_SIZE = 1000;
+        const seen = new Map();
+        let from = 0;
+        while (true) {
+            const { data, error } = await supabase.from('books')
+                .select('id, category').eq('school_id', auth.id).not('category', 'is', null)
+                .order('id', { ascending: true }).range(from, from + PAGE_SIZE - 1);
+            if (error) throw error;
+            if (!data || data.length === 0) break;
+            data.forEach(b => {
+                const c = typeof b.category === 'string' ? b.category.trim() : '';
+                if (c && c.length <= 60) {
+                    const key = normalizeTurkishText(c);
+                    if (!seen.has(key)) seen.set(key, c);
+                }
+            });
+            if (data.length < PAGE_SIZE) break;
+            from += PAGE_SIZE;
+        }
+        const categories = Array.from(seen.values()).sort((a, b) => a.localeCompare(b, 'tr'));
+        res.json({ status: 'success', data: categories });
+    } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
+};
+
 exports.sorgula = async (req, res) => {
     try {
         const { schoolCode, schoolPass, query, type } = req.body;
@@ -2393,6 +2648,31 @@ exports.sorgula = async (req, res) => {
                     if (!isCompleted) activeBooks.push(record);
                 });
             }
+
+            // YENİ: Okul dışı kitaplar — tüm zamanlar, her zaman TAM sayfa/TAM kitap (ayardan bağımsız).
+            // admin_note / externalId / readDate yalnızca yöneticiye döner.
+            const externalRows = await fetchExternalBooks(schoolId, {
+                studentId: student.id,
+                select: 'id, book_name, author, category, page_count, read_date, admin_note'
+            });
+            externalRows.forEach(e => {
+                const pages = e.page_count || 0;
+                totalPages += pages;
+                completedWithPages += 1;
+                const record = {
+                    name: e.book_name, code: '', condition: null,
+                    author: e.author || '', category: e.category || '',
+                    date: formatIsoDateTr(e.read_date), returnDate: formatIsoDateTr(e.read_date),
+                    status: 'Completed', pages, readingStatus: null, pagesRead: null,
+                    unspecified: false, external: true
+                };
+                if (isAdminCaller) {
+                    record.externalId = e.id;
+                    record.readDate = e.read_date;
+                    record.adminNote = e.admin_note || '';
+                }
+                history.push(record);
+            });
 
             const totalReadCount = trackReadingNow
                 ? completedWithPages
@@ -2512,17 +2792,7 @@ exports.getReport = async (req, res) => {
                 const returnDateIst = istanbulDateStr(t.return_date);
                 const monthStr = returnDateIst ? returnDateIst.slice(5, 7) : null;
 
-                if (filterMonth && filterMonth !== 'ALL') {
-                    const fMonthStr = String(filterMonth).trim().toUpperCase();
-                    if (fMonthStr === 'TERM1') {
-                        if (!monthStr || !['07', '08', '09', '10', '11', '12', '01'].includes(monthStr)) return acc;
-                    } else if (fMonthStr === 'TERM2') {
-                        if (!monthStr || !['02', '03', '04', '05', '06'].includes(monthStr)) return acc;
-                    } else {
-                        const targetMonth = String(filterMonth).trim().padStart(2, '0');
-                        if (monthStr !== targetMonth) return acc;
-                    }
-                }
+                if (!matchesMonthFilter(monthStr, filterMonth)) return acc;
 
                 const sNo = t.students.student_no;
                 if (!acc[sNo]) {
@@ -2560,6 +2830,45 @@ exports.getReport = async (req, res) => {
 
                 return acc;
             }, {});
+        }
+
+        // YENİ: Okul dışı (dış) kitaplar — computeReadPages'e hiç girmez; her kayıt TAM kitap/TAM sayfa
+        // sayılır ve okuma durumu (beyan) ayarından bağımsızdır. Ay/yıl filtresi read_date'e göre.
+        const externalRows = await fetchExternalBooks(schoolId, {
+            startDate, endDate, filterGrade, filterClass,
+            select: 'id, book_name, author, category, page_count, read_date, students!inner(student_no, full_name, class_name, grade)'
+        });
+        for (const e of externalRows) {
+            if (!scopeIsAll && !allowedScopeKeys.has(classScopeKey(e.students.grade, e.students.class_name))) continue;
+            const monthStr = e.read_date ? String(e.read_date).slice(5, 7) : null;
+            if (!matchesMonthFilter(monthStr, filterMonth)) continue;
+
+            const sNo = e.students.student_no;
+            if (!reportData[sNo]) {
+                const cName = e.students.grade ? `${e.students.grade}/${e.students.class_name}` : e.students.class_name;
+                reportData[sNo] = { no: sNo, name: e.students.full_name, className: cName, totalPage: 0, books: [] };
+                if (trackReading) {
+                    reportData[sNo].readCount = 0; reportData[sNo].partialCount = 0; reportData[sNo].notReadCount = 0; reportData[sNo].unspecifiedCount = 0;
+                }
+            }
+            const entry = reportData[sNo];
+            const pages = e.page_count || 0;
+            const bookEntry = { name: e.book_name, page: pages, external: true, returnDate: e.read_date };
+            if (e.author) bookEntry.author = e.author;
+            if (trackReading) {
+                bookEntry.pageCount = pages;
+                bookEntry.readingStatus = null;
+                bookEntry.pagesRead = null;
+                bookEntry.unspecified = false;
+                entry.readCount += 1;
+                if (entry.externalCount === undefined) entry.externalCount = 0;
+            }
+            entry.externalCount = (entry.externalCount || 0) + 1;
+            entry.totalPage += pages;
+            entry.books.push(bookEntry);
+        }
+        if (trackReading) {
+            Object.values(reportData).forEach(r => { if (r.externalCount === undefined) r.externalCount = 0; });
         }
 
         let sortedReport = Object.values(reportData).sort((a, b) => b.totalPage - a.totalPage);

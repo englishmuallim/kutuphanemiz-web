@@ -38,6 +38,12 @@ router.post('/undo', libraryController.undo);
 router.post('/sorgula', libraryController.sorgula);
 router.post('/setReadingStatus', libraryController.setReadingStatus);
 
+// Okul dışı (dış) kitaplar — 4 uç da sunucuda yalnızca yönetici (isAdmin)
+router.post('/addExternalBook', libraryController.addExternalBook);
+router.post('/updateExternalBook', libraryController.updateExternalBook);
+router.post('/deleteExternalBook', libraryController.deleteExternalBook);
+router.post('/getExternalBookCategories', libraryController.getExternalBookCategories);
+
 // Öğrenci İşlemleri
 router.post('/addStudent', libraryController.addStudent);
 router.post('/students/bulk', libraryController.bulkAddStudents);

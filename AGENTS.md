@@ -101,6 +101,14 @@ In the same table, columns with the `nt_` prefix belong to Deneliz and must not 
 - `books` — THIS PROJECT ONLY; Deneliz does not access these
 - `transactions` — THIS PROJECT ONLY; Deneliz does not access these
 
+### external_books (okul dışı kitaplar) — Kütüphanemiz yazar, Deneliz okur
+- `external_books`: öğrencinin okul kütüphanesi dışından okuduğu kitaplar. **Kütüphanemiz yazar (yalnızca yönetici), Deneliz okur.** Envantere (`books`) ve ödünç/iade akışına (`transactions`) girmez.
+- Sütunlar: `id`, `school_id`, `student_id` (öğrenci silinince `on delete cascade`), `book_name`, `author`, `category`, `page_count` (1–5000, uygulama 1–2000 uygular), `read_date` (DATE, Türkiye takvim günü), `admin_note`, `created_by`/`created_by_name`/`created_at`, `updated_by`/`updated_at`.
+- Her kayıt **tam kitap ve tam sayfa** sayılır; okuma durumu (beyan) ayarından bağımsızdır, `computeReadPages`'e girmez. Ay ve akademik yıl filtreleri `read_date`'e göre çalışır (okul kitaplarında `return_date`).
+- ⚠️ **`admin_note` (örn. ay sonu komisyon test sonucu) Deneliz tarafında öğrenciye ve öğretmene GÖSTERİLMEMELİDİR.** Yalnızca yönetici görebilir. Kütüphanemiz de bu alanı ve `externalId`'yi yalnızca yöneticiye döndürür.
+- RLS açık, politikasız (diğer tablolarla aynı düzen; sunucu service role ile bağlanır). `school_id` ile `student_id`'nin aynı okula ait olması veritabanında değil sunucuda (`students` sorgusu `school_id` ile) zorlanır.
+- API: `addExternalBook`, `updateExternalBook`, `deleteExternalBook`, `getExternalBookCategories` — hepsi sunucuda `isAdmin` ile korunur.
+
 ### Critical warning
 - `schools`, `students`, `users`, and `session` are shared across this project and Deneliz. Any change in these tables can affect both applications.
 - Teacher/admin authentication data in `users` is currently shared/common across both apps. This may be separated later, but the current runtime behavior assumes they are common.

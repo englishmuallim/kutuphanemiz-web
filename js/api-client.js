@@ -987,6 +987,204 @@ async function islemYap(actionType) {
     } catch (error) { Swal.fire({ icon: 'error', title: 'Hata', text: error.message }); }
 }
 
+// =========================================================================
+// 🏫 OKUL DIŞI KİTAPLAR (yalnızca yönetici) — sorgu ekranında ekle/düzenle/sil.
+// Sunucu 4 ucu da isAdmin ile korur; buradaki rol kontrolü yalnızca düğmeleri göstermek içindir.
+// Serbest metinler (kitap adı, yazar, tür, not) HTML'e DAİMA ktEscapeHtml ile basılır; form
+// değerleri value="..." içine gömülmez, didOpen içinde .value ile atanır.
+// =========================================================================
+function ktEscapeHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+const EXT_BOOK_FORM_STYLE = `
+    <style>
+        .extbook-form { display: flex; flex-direction: column; width: 100%; box-sizing: border-box; text-align: left; font-size: 0.85rem; color: #374151; }
+        .extbook-field { display: flex; flex-direction: column; align-items: stretch; width: 100%; margin: 0 0 10px 0; }
+        .extbook-field label.extbook-label { display: block; font-weight: bold; margin: 0 0 4px 0; }
+        .extbook-field label.extbook-label small { font-weight: normal; color: #9ca3af; }
+        .extbook-form input.extbook-input, .extbook-form textarea.extbook-input { display: block; width: 100%; max-width: 100%; box-sizing: border-box; margin: 0; }
+        .extbook-row { display: flex; gap: 10px; }
+        .extbook-row .extbook-field { flex: 1; min-width: 0; }
+        .extbook-student { font-weight: bold; color: #4f46e5; margin: 0 0 12px 0; }
+    </style>
+`;
+
+function ktTodayLocalIso() {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+async function fetchExternalBookCategories() {
+    try {
+        const res = await fetch('/api/getExternalBookCategories', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...ktAuthFields() })
+        });
+        const data = await res.json();
+        return (data && data.status === 'success' && Array.isArray(data.data)) ? data.data : [];
+    } catch (e) { return []; }
+}
+
+// Formu bir kez açar. Dönüş: { cancelled:true } ya da { payload } (girilen, doğrulanmış değerler).
+async function showExternalBookForm(studentName, draft, categories, isEdit) {
+    const optionsHtml = categories.map(c => `<option value="${ktEscapeHtml(c)}"></option>`).join('');
+    const result = await Swal.fire({
+        title: isEdit ? 'Okul Dışı Kitabı Düzenle' : 'Okul Dışı Kitap Ekle',
+        html: `
+            ${EXT_BOOK_FORM_STYLE}
+            <div class="extbook-form">
+                <div class="extbook-student" id="swal-ext-student"></div>
+                <div class="extbook-field">
+                    <label class="extbook-label" for="swal-ext-name">Kitap Adı</label>
+                    <input type="text" id="swal-ext-name" class="swal2-input extbook-input" maxlength="200" autocomplete="off">
+                </div>
+                <div class="extbook-field">
+                    <label class="extbook-label" for="swal-ext-author">Yazar <small>(isteğe bağlı)</small></label>
+                    <input type="text" id="swal-ext-author" class="swal2-input extbook-input" maxlength="100" autocomplete="off">
+                </div>
+                <div class="extbook-row">
+                    <div class="extbook-field">
+                        <label class="extbook-label" for="swal-ext-pages">Sayfa Sayısı</label>
+                        <input type="number" id="swal-ext-pages" class="swal2-input extbook-input" min="1" max="2000" step="1">
+                    </div>
+                    <div class="extbook-field">
+                        <label class="extbook-label" for="swal-ext-date">Okuma Tarihi</label>
+                        <input type="date" id="swal-ext-date" class="swal2-input extbook-input">
+                    </div>
+                </div>
+                <div class="extbook-field">
+                    <label class="extbook-label" for="swal-ext-category">Tür <small>(isteğe bağlı)</small></label>
+                    <input type="text" id="swal-ext-category" class="swal2-input extbook-input" maxlength="60" list="swal-ext-category-list" autocomplete="off">
+                    <datalist id="swal-ext-category-list">${optionsHtml}</datalist>
+                </div>
+                <div class="extbook-field">
+                    <label class="extbook-label" for="swal-ext-note">Yönetici Notu <small>(isteğe bağlı, yalnızca yöneticiler görür)</small></label>
+                    <textarea id="swal-ext-note" class="swal2-textarea extbook-input" maxlength="500" rows="3"></textarea>
+                </div>
+            </div>`,
+        showCancelButton: true,
+        confirmButtonText: 'Kaydet',
+        cancelButtonText: 'Vazgeç',
+        confirmButtonColor: '#10b981',
+        focusConfirm: false,
+        didOpen: () => {
+            document.getElementById('swal-ext-student').textContent = studentName || '';
+            document.getElementById('swal-ext-name').value = draft.bookName || '';
+            document.getElementById('swal-ext-author').value = draft.author || '';
+            document.getElementById('swal-ext-pages').value = draft.pageCount || '';
+            const dateEl = document.getElementById('swal-ext-date');
+            dateEl.max = ktTodayLocalIso();
+            dateEl.value = draft.readDate || ktTodayLocalIso();
+            document.getElementById('swal-ext-category').value = draft.category || '';
+            document.getElementById('swal-ext-note').value = draft.adminNote || '';
+            document.getElementById('swal-ext-name').focus();
+        },
+        preConfirm: () => {
+            const payload = {
+                bookName: document.getElementById('swal-ext-name').value.trim(),
+                author: document.getElementById('swal-ext-author').value.trim(),
+                pageCount: document.getElementById('swal-ext-pages').value.trim(),
+                readDate: document.getElementById('swal-ext-date').value,
+                category: document.getElementById('swal-ext-category').value.trim(),
+                adminNote: document.getElementById('swal-ext-note').value.trim()
+            };
+            if (!payload.bookName) { Swal.showValidationMessage('Kitap adı zorunludur.'); return false; }
+            if (!/^\d{1,4}$/.test(payload.pageCount) || Number(payload.pageCount) < 1 || Number(payload.pageCount) > 2000) {
+                Swal.showValidationMessage('Sayfa sayısı 1 ile 2000 arasında olmalı.'); return false;
+            }
+            if (!payload.readDate) { Swal.showValidationMessage('Okuma tarihi zorunludur.'); return false; }
+            if (payload.readDate > ktTodayLocalIso()) { Swal.showValidationMessage('Okuma tarihi gelecekte olamaz.'); return false; }
+            payload.pageCount = Number(payload.pageCount);
+            return payload;
+        }
+    });
+    if (!result.isConfirmed || !result.value) return { cancelled: true };
+    return { payload: result.value };
+}
+
+// Sunucuya gönderir. Dönüş: sunucu yanıtı ya da bağlantı hatasında null (hata penceresi gösterilmiş olur).
+async function submitExternalBook(endpoint, body) {
+    Swal.fire({ title: 'Kaydediliyor...', allowOutsideClick: false, didOpen: () => Swal.showLoading() });
+    try {
+        const res = await fetch(endpoint, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...ktAuthFields(), ...body })
+        });
+        const data = await res.json();
+        Swal.close();
+        return data;
+    } catch (e) {
+        Swal.close();
+        await Swal.fire({ icon: 'error', title: 'Bağlantı Hatası', text: 'Sunucuyla iletişim kurulamadı. Lütfen tekrar deneyin.' });
+        return null;
+    }
+}
+
+// existing verilirse düzenleme, verilmezse ekleme. Kaydedilirse onSaved() çağrılır.
+async function openExternalBookForm(studentNo, studentName, existing, onSaved) {
+    const categories = await fetchExternalBookCategories();
+    const isEdit = !!existing;
+    let draft = existing ? {
+        bookName: existing.name, author: existing.author, pageCount: existing.pages,
+        readDate: existing.readDate, category: existing.category, adminNote: existing.adminNote
+    } : {};
+
+    while (true) {
+        const formResult = await showExternalBookForm(studentName, draft, categories, isEdit);
+        if (formResult.cancelled) return;
+        draft = formResult.payload;
+
+        const endpoint = isEdit ? '/api/updateExternalBook' : '/api/addExternalBook';
+        const base = isEdit ? { id: existing.externalId, ...draft } : { studentNo, ...draft };
+
+        let data = await submitExternalBook(endpoint, base);
+        if (!data) continue; // bağlantı hatası: aynı değerlerle formu yeniden aç
+
+        if (data.status === 'duplicate_warning') {
+            const confirm = await Swal.fire({
+                icon: 'warning', title: 'Yinelenen Kayıt Olabilir', text: data.message,
+                showCancelButton: true, confirmButtonText: 'Yine de kaydet', cancelButtonText: 'Vazgeç',
+                confirmButtonColor: '#f59e0b', cancelButtonColor: '#6b7280'
+            });
+            if (!confirm.isConfirmed) continue; // forma geri dön, girilenler kaybolmaz
+            data = await submitExternalBook(endpoint, { ...base, confirmDuplicate: true });
+            if (!data) continue;
+        }
+
+        if (data.status === 'success') {
+            Swal.mixin({ toast: true, position: 'top-end', showConfirmButton: false, timer: 2500, timerProgressBar: true })
+                .fire({ icon: 'success', title: data.message || 'Kaydedildi' });
+            if (typeof onSaved === 'function') await onSaved();
+            return;
+        }
+
+        // Sunucu doğrulama/yetki hatası: mesajı göster, girilenlerle formu yeniden aç
+        await Swal.fire({ icon: 'error', title: 'Kaydedilemedi', text: (data && data.message) || 'İşlem başarısız oldu.' });
+    }
+}
+
+async function deleteExternalBookRow(row, onSaved) {
+    const confirm = await Swal.fire({
+        icon: 'warning', title: 'Emin misiniz?',
+        html: `<b id="swal-ext-del-name"></b> adlı okul dışı kitap kaydı silinecek. Bu işlem geri alınamaz.`,
+        showCancelButton: true, confirmButtonText: 'Evet, Sil', cancelButtonText: 'Vazgeç',
+        confirmButtonColor: '#ef4444', cancelButtonColor: '#6b7280',
+        didOpen: () => { document.getElementById('swal-ext-del-name').textContent = row.name || ''; }
+    });
+    if (!confirm.isConfirmed) return;
+
+    const data = await submitExternalBook('/api/deleteExternalBook', { id: row.externalId });
+    if (!data) return;
+    if (data.status === 'success') {
+        Swal.mixin({ toast: true, position: 'top-end', showConfirmButton: false, timer: 2500, timerProgressBar: true })
+            .fire({ icon: 'success', title: data.message || 'Silindi' });
+        if (typeof onSaved === 'function') await onSaved();
+    } else {
+        await Swal.fire({ icon: 'error', title: 'Silinemedi', text: data.message || 'İşlem başarısız oldu.' });
+    }
+}
+
 async function sorgula(incomingType) {
     const inputEl = document.getElementById("sorguInput");
     const resultArea = document.getElementById("sorguSonucAlani");
@@ -1042,6 +1240,7 @@ async function sorgula(incomingType) {
                         <div style="flex:1; text-align:center;"><div style="font-weight:bold; color:#3730a3;">${std.totalReadPages}</div><div style="font-size:0.7rem;">Toplam Sayfa</div></div>
                         <div style="flex:1; text-align:center;"><div style="font-weight:bold; color:#059669;">${std.totalReadCount}</div><div style="font-size:0.7rem;">Okuduğu</div></div>
                     </div>
+                    ${localStorage.getItem('kt_role') === 'admin' ? `<div style="margin-top:10px; text-align:center;"><button id="ext-book-add-btn" type="button" style="background:#eef2ff; color:#4f46e5; border:1px solid #c7d2fe; border-radius:8px; padding:6px 12px; cursor:pointer; font-weight:bold; font-size:0.8rem;">🏫 Okul Dışı Kitap Ekle</button></div>` : ''}
                     <hr style="margin:10px 0; border:0; border-top:1px solid #eee;">
                     <div style="font-weight:bold; font-size:0.8rem; margin-bottom:5px;">Elindeki Kitaplar:</div>`;
 
@@ -1052,6 +1251,17 @@ async function sorgula(incomingType) {
                 <div id="history-${std.no}" class="hidden" style="margin-top:10px; max-height:150px; overflow-y:auto;">`;
 
                 std.history.forEach((h, idx) => {
+                    if (h.external) {
+                        // Okul dışı kitap: serbest metinler kaçışlanır; düzenle/sil yalnızca sunucu externalId döndürdüyse (yönetici).
+                        let extIcons = '';
+                        if (h.externalId && localStorage.getItem('kt_role') === 'admin') {
+                            extIcons = `<span class="history-ext-edit" data-idx="${idx}" style="margin-left:8px; cursor:pointer;" title="Düzenle">✏️</span><span class="history-ext-delete" data-idx="${idx}" style="margin-left:6px; cursor:pointer;" title="Sil">🗑️</span>`;
+                        }
+                        const extNote = h.adminNote ? `<div style="color:#6b7280; font-size:0.72rem; margin-left:18px;">Not: ${ktEscapeHtml(h.adminNote)}</div>` : '';
+                        const extMeta = [h.author, h.category, h.returnDate].filter(Boolean).map(ktEscapeHtml).join(' · ');
+                        html += `<div style="font-size:0.8rem; padding:5px 0; border-bottom:1px solid #f3f4f6;">🏫 ${ktEscapeHtml(h.name)} <span style="color:#6b7280;">(${Number(h.pages) || 0} syf)</span><span style="margin-left:6px; color:#4f46e5; font-weight:bold; font-size:0.75rem;">Okul dışı</span>${extIcons}${extMeta ? `<div style="color:#9ca3af; font-size:0.72rem; margin-left:18px;">${extMeta}</div>` : ''}${extNote}</div>`;
+                        return;
+                    }
                     if (h.status === 'Completed') {
                         // YENİ: Okuma durumu rozeti (belirtilmemişse ve "belirtilmedi" koşulu
                         // sunucudan gelmemişse hiçbir rozet gösterilmez)
@@ -1078,6 +1288,26 @@ async function sorgula(incomingType) {
             // YENİ (Faz A2): Düzelt ikonlarına, kitap adını onclick string'ine gömmeden
             // (tırnak/kaçış riski olmadan) event listener bağlanır.
             if (res.result.type === 'student') {
+                // Okul dışı kitap: ekle / düzenle / sil (yalnızca yönetici düğmeleri DOM'da bulunur)
+                const refreshStudentView = async () => {
+                    const panelEl = document.getElementById(`history-${std.no}`);
+                    const wasOpen = panelEl ? !panelEl.classList.contains('hidden') : false;
+                    await sorgula('student');
+                    const refreshedPanel = document.getElementById(`history-${std.no}`);
+                    if (refreshedPanel && wasOpen) refreshedPanel.classList.remove('hidden');
+                    if (typeof getLeaderboard === 'function') getLeaderboard().catch(() => {}); // Kitap Kurtları'nı beklemeden tazele
+                };
+                const extAddBtn = document.getElementById('ext-book-add-btn');
+                if (extAddBtn) extAddBtn.addEventListener('click', () => openExternalBookForm(std.no, std.name, null, refreshStudentView));
+                resultArea.querySelectorAll('.history-ext-edit').forEach(icon => {
+                    const h = std.history[parseInt(icon.dataset.idx, 10)];
+                    icon.addEventListener('click', () => openExternalBookForm(std.no, std.name, h, refreshStudentView));
+                });
+                resultArea.querySelectorAll('.history-ext-delete').forEach(icon => {
+                    const h = std.history[parseInt(icon.dataset.idx, 10)];
+                    icon.addEventListener('click', () => deleteExternalBookRow(h, refreshStudentView));
+                });
+
                 resultArea.querySelectorAll('.history-edit-icon').forEach(icon => {
                     const idx = parseInt(icon.dataset.idx, 10);
                     const h = std.history[idx];
@@ -1088,6 +1318,7 @@ async function sorgula(incomingType) {
                             await sorgula('student');
                             const refreshedPanel = document.getElementById(`history-${std.no}`);
                             if (refreshedPanel && wasOpen) refreshedPanel.classList.remove('hidden');
+                            if (typeof getLeaderboard === 'function') getLeaderboard().catch(() => {}); // Kitap Kurtları'nı beklemeden tazele
                         });
                     });
                 });
@@ -1345,7 +1576,10 @@ async function getReport() {
                         let pageText = `${b.page} syf`;
                         let rowStyle = '';
 
-                        if (b.readingStatus === 'read') {
+                        if (b.external) {
+                            // Okul dışı kitap: her zaman tam sayfa; düzenle/sil raporda YOK (sorgu ekranında).
+                            badge = '<span style="margin-left:6px; color:#4f46e5; font-weight:bold; font-size:0.75rem;">🏫 Okul dışı</span>';
+                        } else if (b.readingStatus === 'read') {
                             badge = '<span style="margin-left:6px; color:#059669; font-weight:bold; font-size:0.75rem;">✅ Okudu</span>';
                         } else if (b.readingStatus === 'partially_read') {
                             badge = '<span style="margin-left:6px; color:#b45309; font-weight:bold; font-size:0.75rem;">📖 Kısmen</span>';
@@ -1366,7 +1600,7 @@ async function getReport() {
                             editIcon = `<span class="report-edit-icon hide-on-print" data-item-idx="${index}" data-book-idx="${bookIndex}" style="margin-left:8px; cursor:pointer;" title="Okuma durumunu düzelt">✏️</span>`;
                         }
 
-                        booksHtml += `<div style="padding: 4px 0; border-bottom: 1px dashed #e5e7eb; ${rowStyle}">📕 ${b.name}${badge}${editIcon} <span style="color:#6b7280; float:right;">${pageText}</span></div>`;
+                        booksHtml += `<div style="padding: 4px 0; border-bottom: 1px dashed #e5e7eb; ${rowStyle}">${b.external ? '🏫 ' + ktEscapeHtml(b.name) : '📕 ' + b.name}${badge}${editIcon} <span style="color:#6b7280; float:right;">${pageText}</span></div>`;
                     });
                 } else {
                     booksHtml = `<div style="color:#9ca3af;">Veri yok.</div>`;
@@ -1375,7 +1609,7 @@ async function getReport() {
                 // YENİ (Faz B): ayar açıkken (item.readCount tanımlıysa) özet satırı
                 let summaryLine = '';
                 if (item.readCount !== undefined) {
-                    summaryLine = `<div style="font-size:0.75rem; color:#6b7280; margin-top:2px;">✅ ${item.readCount} · 📖 ${item.partialCount} · ❌ ${item.notReadCount} · <span style="color:#9ca3af;">belirtilmedi ${item.unspecifiedCount}</span></div>`;
+                    summaryLine = `<div style="font-size:0.75rem; color:#6b7280; margin-top:2px;">✅ ${item.readCount} · 📖 ${item.partialCount} · ❌ ${item.notReadCount} · <span style="color:#9ca3af;">belirtilmedi ${item.unspecifiedCount}</span>${item.externalCount > 0 ? ` · 🏫 ${Number(item.externalCount)}` : ''}</div>`;
                 }
 
                 html += `<div class="report-item" data-student-no="${item.no}" onclick="this.classList.toggle('active')">
@@ -1410,6 +1644,7 @@ async function getReport() {
                     ev.stopPropagation(); // kartın açılıp/kapanmasını tetiklemesin
                     editReadingStatusForHistoryRow(b.transactionId, b.name, b.pageCount, b.readingStatus, b.pagesRead, async () => {
                         await getReport(); // aynı filtrelerle yeniden çek; açık kartlar yukarıdaki mantıkla korunur
+                        if (typeof getLeaderboard === 'function') getLeaderboard().catch(() => {}); // Kitap Kurtları'nı beklemeden tazele
                     });
                 });
             });
