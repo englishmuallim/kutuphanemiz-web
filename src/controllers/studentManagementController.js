@@ -1,6 +1,7 @@
 const supabase = require('../api/supabase');
 const { getSchoolAuth, isAdmin, isDuplicateStudentConstraintError } = require('./libraryController');
 const { getGradesForSchoolType, buildStudentSearchOrFilter, buildGraduatedStudentNo } = require('../utils/studentUtils');
+const { getCurrentAcademicYear } = require('../utils/academicYear');
 const { removePhotoFile } = require('./studentPhotoController');
 
 // Tek bir yerde sabit: listStudents'ın sayfa sınırı, limitReached hesabı da buna bakar.
@@ -225,16 +226,12 @@ exports.archiveStudent = async (req, res) => {
             return res.json({ status: 'error', message: 'Bu öğrencinin üzerinde teslim edilmemiş kitap bulunuyor. Önce kitapları iade almalısınız!' });
         }
 
-        const { data: school, error: schoolError } = await supabase.from('schools')
-            .select('active_academic_year')
-            .eq('id', auth.id)
-            .single();
-        if (schoolError) throw schoolError;
-
-        const activeYear = school?.active_academic_year;
-        const newStudentNo = activeYear ? buildGraduatedStudentNo(student.student_no, activeYear) : null;
+        // Arşiv numarası eki: akademik yıl takvimden (Europe/Istanbul) hesaplanır, DB'deki
+        // ayara bağlı değildir. Ek = yılın BİTİŞ yılı (ör. Aralık 2026 → 2026-2027 → "…2027").
+        const newStudentNo = buildGraduatedStudentNo(student.student_no, getCurrentAcademicYear());
         if (!newStudentNo) {
-            return res.json({ status: 'error', message: 'Önce Ayarlar sayfasından Aktif Akademik Yıl seçilmeli.' });
+            console.error(`[archiveStudent] Akademik yıl hesaplanamadı — öğrenciye dokunulmadı. schoolId=${auth.id}`);
+            return res.status(500).json({ status: 'error', message: 'Akademik yıl hesaplanamadığı için öğrenci arşivlenemedi.' });
         }
 
         const { error: updateError } = await supabase.from('students')
