@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const supabase = require('../api/supabase');
 const { normalizeTurkishText, buildGraduatedStudentNo, buildStudentSearchOrFilter, classTeacherOfToKtFormat, classScopeKey, classScopeKeyFromCombo, getSchoolTypeInfo, getPromotionAction } = require('../utils/studentUtils');
+const { getCurrentAcademicYear, getAcademicYearRange } = require('../utils/academicYear');
 const { createSignedPhotoUrlMap } = require('../utils/photoStorage');
 const { hashPassword, verifyPassword, isHashed } = require('../utils/passwordHash');
 const {
@@ -1852,12 +1853,9 @@ exports.kitapVer = async (req, res) => {
 
         const now = new Date();
         const today = now.toISOString();
-        const currentYear = now.getFullYear();
-        const currentMonth = now.getMonth(); // 0=Ocak, 1=Şubat, ..., 8=Eylül
 
-        // Eğer şu an Ağustos'tan (7) önce bir aydaysak, eğitim yılı geçen sene başlamıştır.
-        const startYear = currentMonth < 7 ? currentYear - 1 : currentYear;
-        const academicYear = `${startYear}-${startYear + 1}`;
+        // Akademik yıl takvimden (Europe/Istanbul günü; 1 Temmuz yeni yılı başlatır).
+        const academicYear = getCurrentAcademicYear();
 
         // Eğer formdan durum geldiyse (seçildiyse) ekle
         let updateData = { status: 'borrowed' };
@@ -1970,25 +1968,14 @@ function calculateMaxDays(pageCount, settings, mode = 'max') {
 // ==========================================
 /**
  * "2025-2026" → { startDate: '2025-07-01', endDate: '2026-06-30' }
- * yearString boş gelirse, bulunduğumuz tarihe göre otomatik hesaplar.
+ * yearString boş/geçersiz gelirse, takvimden (Europe/Istanbul) mevcut akademik yılı hesaplar.
  * Türkiye eğitim takvimi: 1 Temmuz başlangıç, 30 Haziran bitiş.
  */
 function getAcademicYearDates(yearString) {
-    let startYear, endYear;
-
-    if (yearString && /^\d{4}-\d{4}$/.test(yearString)) {
-        [startYear, endYear] = yearString.split('-').map(Number);
-    } else {
-        // Otomatik hesapla: Temmuz (ay indeksi 6) ve sonrası = yeni yıl başladı
-        const now = new Date();
-        startYear = now.getMonth() >= 6 ? now.getFullYear() : now.getFullYear() - 1;
-        endYear = startYear + 1;
-    }
-
-    return {
-        startDate: `${startYear}-07-01`,
-        endDate:   `${endYear}-06-30`
-    };
+    // Geçerli (ardışık yıllı) bir yıl string'i verilmişse onu, değilse takvimden hesaplanan mevcut
+    // akademik yılı (Europe/Istanbul günü) kullan.
+    const range = getAcademicYearRange(yearString) || getAcademicYearRange(getCurrentAcademicYear());
+    return { startDate: range.startDate, endDate: range.endDate };
 }
 
 exports.kitapAl = async (req, res) => {
@@ -2420,10 +2407,9 @@ function validateExternalBookInput(body, { today, minDate }) {
     return { value: { book_name: bookName, author: author.value, category: category.value, page_count: pageCount, read_date: readDate, admin_note: adminNote.value } };
 }
 
+// Mevcut akademik yılın başlangıç tarihi (YYYY-07-01); takvimden hesaplanır, DB'ye gitmez.
 async function getActiveAcademicYearStart(schoolId) {
-    const { data, error } = await supabase.from('schools').select('active_academic_year').eq('id', schoolId).single();
-    if (error) throw error;
-    return getAcademicYearDates(data?.active_academic_year || null).startDate;
+    return getAcademicYearDates(null).startDate;
 }
 
 /** Aynı öğrenci + normalize kitap adı + read_date'in aynı yıl-ayı. */
@@ -2729,7 +2715,7 @@ exports.computeReadPages = computeReadPages;
 exports.getReport = async (req, res) => {
     try {
         const { schoolCode, schoolPass, filterGrade, filterClass, filterMonth, academicYear: reqYear } = req.body;
-        // YENİ: getSchoolAuth'a geçildi ki schoolId'ye ek olarak DB'den yıl da çekilebisin
+        // getSchoolAuth ile yetki/okul kapsamı alınır (akademik yıl DB'den değil takvimden gelir)
         const auth = await getSchoolAuth(schoolCode, schoolPass);
         if (!auth) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
 
@@ -2750,14 +2736,8 @@ exports.getReport = async (req, res) => {
         const scopeIsAll = effectiveClasses.includes('ALL');
         const allowedScopeKeys = scopeIsAll ? null : new Set(effectiveClasses.map(classScopeKeyFromCombo).filter(Boolean));
 
-        // YENİ: Hibrit Yıl Kaynağı — önce req.body'den, yoksa DB'den
-        let academicYear = reqYear;
-        if (!academicYear) {
-            const { data: school } = await supabase
-                .from('schools').select('active_academic_year').eq('id', schoolId).single();
-            academicYear = school?.active_academic_year || null;
-        }
-        const { startDate, endDate } = getAcademicYearDates(academicYear);
+        // Yıl kaynağı: istekte geçerli bir yıl varsa o; yoksa/bozuksa takvimden mevcut yıl.
+        const { startDate, endDate } = getAcademicYearDates(reqYear);
 
         // YENİ: Bir kitap artık İADE EDİLDİĞİ aya/döneme/eğitim yılına sayılıyor (borrow_date değil).
         // return_date timestamptz olduğu için pencere sınırları Türkiye saatine (+03:00, DST yok)
@@ -3367,19 +3347,13 @@ exports.getStudentByNo = async (req, res) => {
 exports.getLogs = async (req, res) => {
     try {
         const { schoolCode, schoolPass, filterDate, academicYear: reqYear } = req.body;
-        // YENİ: getSchoolAuth'a geçildi ki DB'den yıl da çekilebisin
+        // getSchoolAuth ile yetki/okul kapsamı alınır (akademik yıl DB'den değil takvimden gelir)
         const auth = await getSchoolAuth(schoolCode, schoolPass);
         if (!auth) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
         const schoolId = auth.id;
 
-        // YENİ: Hibrit Yıl Kaynağı — önce req.body'den, yoksa DB'den
-        let academicYear = reqYear;
-        if (!academicYear) {
-            const { data: school } = await supabase
-                .from('schools').select('active_academic_year').eq('id', schoolId).single();
-            academicYear = school?.active_academic_year || null;
-        }
-        const { startDate, endDate } = getAcademicYearDates(academicYear);
+        // Yıl kaynağı: istekte geçerli bir yıl varsa o; yoksa/bozuksa takvimden mevcut yıl.
+        const { startDate, endDate } = getAcademicYearDates(reqYear);
 
         let query = supabase.from('transactions')
             .select('id, created_at, borrow_date, return_date, status, handed_by, received_by, academic_year, borrow_condition, return_condition, students(student_no, full_name, grade, class_name), books(barcode, book_name)')
