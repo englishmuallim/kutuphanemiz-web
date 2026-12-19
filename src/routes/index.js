@@ -64,7 +64,6 @@ router.post('/deleteBook', libraryController.deleteBook);
 // Ayarlar
 router.post('/getSettings', libraryController.getSettings);
 router.post('/updateSettings', libraryController.updateSettings);
-router.post('/updateAcademicYear', libraryController.updateAcademicYear); // YENİ: Eğitim Yılı
 router.post('/promoteStudentsPreview', libraryController.promoteStudentsPreview); // Sınıf atlatma önizlemesi (salt-okunur)
 router.post('/promoteAllStudents', libraryController.promoteAllStudents); // YENİ: Sınıf Atlatma
 // YENİ: Okul Logosu Yükleme - ham binary body, bu route'a özel raw parser

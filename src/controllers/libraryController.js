@@ -3187,10 +3187,10 @@ exports.getSettings = async (req, res) => {
         const auth = await getSchoolAuth(schoolCode, schoolPass);
         if (!auth) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
 
-        // YENİ: active_academic_year ve logo_url'ü de döndürmek için schools tablosunu ayrıca sorgula
+        // logo_url'ü döndürmek için schools tablosunu ayrıca sorgula
         const { data: school } = await supabase
             .from('schools')
-            .select('active_academic_year, logo_url')
+            .select('logo_url')
             .eq('id', auth.id)
             .single();
 
@@ -3212,7 +3212,6 @@ exports.getSettings = async (req, res) => {
             status: 'success',
             data: {
                 ...auth.settings,
-                active_academic_year: school?.active_academic_year || null,
                 logo_url: school?.logo_url || null
             }
         });
@@ -3751,42 +3750,9 @@ exports.magicLogin = async (req, res) => {
 };
 
 // ==========================================
-// YENİ: EĞİTİM-ÖĞRETİM YILI GÜNCELLEME
-// ==========================================
-exports.updateAcademicYear = async (req, res) => {
-    try {
-        const { schoolCode, schoolPass, academicYear } = req.body;
-        const auth = await getSchoolAuth(schoolCode, schoolPass);
-        if (!auth) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
-
-        // Yetki kontrolü: Sadece admin güncelleyebilir
-        if (auth.role !== 'admin') {
-            return res.json({ status: 'error', message: 'Bu işlem için yönetici yetkisi gereklidir.' });
-        }
-
-        // Format kontrolü: "2024-2025" biçiminde olmalı
-        const yearRegex = /^\d{4}-\d{4}$/;
-        if (academicYear && !yearRegex.test(academicYear)) {
-            return res.json({ status: 'error', message: 'Geçersiz yıl formatı. "2024-2025" biçiminde girin.' });
-        }
-
-        const { error } = await supabase
-            .from('schools')
-            .update({ active_academic_year: academicYear || null })
-            .eq('id', auth.id);
-
-        if (error) throw error;
-
-        res.json({ status: 'success', message: `Eğitim-öğretim yılı "${academicYear || 'boşaltıldı'}" olarak güncellendi.` });
-    } catch (error) {
-        res.status(500).json({ status: 'error', message: error.message });
-    }
-};
-
-// ==========================================
 // YENİ: SINIF ATLATMA (YIL SONU TOPLU TERFİ/MEZUNİYET)
 // ==========================================
-// "Kapanan yıl" takvimden hesaplanır (schools.active_academic_year KULLANILMAZ): İstanbul takvim
+// "Kapanan yıl" takvimden hesaplanır (DB'de saklanan bir akademik yıl ayarına bağlı değildir): İstanbul takvim
 // yılı - 1 başlangıçlı yıl, aydan bağımsız. Mezun eki = kapanan yılın BİTİŞ yılı.
 
 /**
