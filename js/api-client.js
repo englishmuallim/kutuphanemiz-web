@@ -1449,32 +1449,6 @@ async function saveStudentEdit() {
     } catch (e) { Swal.fire('Hata', 'Sunucu hatası', 'error'); }
 }
 
-// Güvenli Silme (Zırhlı Buton)
-async function deleteStudentEdit() {
-    const studentName = document.getElementById("editS_name").value;
-    const studentNo = document.getElementById("editS_oldNo").value;
-
-    const confirmed = await Swal.fire({
-        title: 'Emin misiniz?',
-        html: `<b>${studentName}</b> adlı öğrenciyi sistemden silmek/arşivlemek üzeresiniz.<br><br><i>Not: Üzerinde teslim edilmemiş kitap varsa silinemez.</i>`,
-        icon: 'warning', showCancelButton: true, confirmButtonColor: '#ef4444', cancelButtonColor: '#6b7280', confirmButtonText: 'Evet, Sil!', cancelButtonText: 'İptal'
-    });
-
-    if (!confirmed.isConfirmed) return;
-
-    Swal.fire({ title: 'Siliniyor...', didOpen: () => Swal.showLoading() });
-    try {
-        const res = await fetch('/api/archive', { // Mevcut arşivleme servisimizi kullanıyoruz
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...ktAuthFields(), code: studentNo, type: 'student' })
-        });
-        const r = await res.json();
-        if (r.status === 'success') {
-            Swal.fire('Silindi', 'Öğrenci başarıyla silindi.', 'success');
-            closeStudentEditModal();
-        } else Swal.fire('Hata', r.message, 'error');
-    } catch (e) { Swal.fire('Hata', 'Sunucu hatası', 'error'); }
-}
 // Öğrenci Düzenleme Modalını Kapat ve Temizle
 function closeStudentEditModal() {
     // 1. Modalı gizle

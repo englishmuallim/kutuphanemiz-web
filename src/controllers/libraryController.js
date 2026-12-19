@@ -3170,21 +3170,6 @@ exports.archiveRecord = async (req, res) => {
             if (book.status === 'borrowed') return res.json({ status: 'error', message: 'Kitap şu an öğrencide, arşive alınamaz!' });
 
             await supabase.from('books').update({ is_active: false }).eq('school_id', schoolId).eq('barcode', code);
-        } else if (type === 'student') {
-            const { data: student } = await supabase.from('students').select('id').eq('school_id', schoolId).eq('student_no', code).single();
-            if (!student) return res.json({ status: 'error', message: 'Öğrenci bulunamadı.' });
-
-            const { count: activeTransCount } = await supabase.from('transactions')
-                .select('id', { count: 'exact', head: true })
-                .eq('school_id', schoolId)
-                .eq('student_id', student.id)
-                .eq('status', 'borrowed');
-
-            if (activeTransCount && activeTransCount > 0) {
-                return res.json({ status: 'error', message: 'Bu öğrencinin üzerinde teslim edilmemiş kitap bulunuyor. Önce kitapları iade almalısınız!' });
-            }
-
-            await supabase.from('students').update({ is_active: false }).eq('id', student.id);
         } else {
             return res.json({ status: 'error', message: 'Geçersiz işlem tipi.' });
         }
