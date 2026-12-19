@@ -216,7 +216,7 @@ exports.archiveStudent = async (req, res) => {
         if (!student) return res.json({ status: 'error', message: 'Öğrenci bulunamadı.' });
         if (!student.is_active) return res.json({ status: 'error', message: 'Öğrenci zaten arşivlenmiş.' });
 
-        // İade edilmemiş kitap kontrolü (archiveRecord'daki mevcut mantıkla aynı)
+        // İade edilmemiş kitap kontrolü (öğrenci arşivlenmeden önce)
         const { count: activeTransCount } = await supabase.from('transactions')
             .select('id', { count: 'exact', head: true })
             .eq('school_id', auth.id)

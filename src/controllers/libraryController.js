@@ -3156,29 +3156,6 @@ exports.getGlobalBooks = async (req, res) => {
 };
 
 // ==========================================
-// YENİ: SOFT-DELETE (ARŞİVLEME)
-// ==========================================
-exports.archiveRecord = async (req, res) => {
-    try {
-        const { schoolCode, schoolPass, type, code } = req.body;
-        const schoolId = await getSchoolId(schoolCode, schoolPass);
-        if (!schoolId) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
-
-        if (type === 'book') {
-            const { data: book } = await supabase.from('books').select('status').eq('school_id', schoolId).eq('barcode', code).single();
-            if (!book) return res.json({ status: 'error', message: 'Kitap bulunamadı.' });
-            if (book.status === 'borrowed') return res.json({ status: 'error', message: 'Kitap şu an öğrencide, arşive alınamaz!' });
-
-            await supabase.from('books').update({ is_active: false }).eq('school_id', schoolId).eq('barcode', code);
-        } else {
-            return res.json({ status: 'error', message: 'Geçersiz işlem tipi.' });
-        }
-
-        res.json({ status: 'success', message: 'Kayıt başarıyla arşive gönderildi.' });
-    } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
-};
-
-// ==========================================
 // AYARLAR (YÖNETİM PANELİ)
 // ==========================================
 exports.getSettings = async (req, res) => {

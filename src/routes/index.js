@@ -54,7 +54,6 @@ router.get('/globalBooks', libraryController.getGlobalBooks);
 router.post('/books/bulk', libraryController.bulkAddBooks);
 router.post('/books/check-barcodes', libraryController.checkBookBarcodes);
 router.post('/books/bulk-delete', libraryController.bulkDeleteBooks);
-router.post('/archive', libraryController.archiveRecord);
 
 // Kitap Arama, Düzenleme, Silme
 router.post('/searchBooks', libraryController.searchBooks);
