@@ -2334,7 +2334,7 @@ function matchesMonthFilter(monthStr, filterMonth) {
 
 /** Sayfalı (1000'lik range döngüsü) okuma — 1000 satır sınırına takılmaz. */
 async function fetchExternalBooks(schoolId, opts = {}) {
-    const { studentId = null, startDate = null, endDate = null, filterGrade = null, filterClass = null, select = EXTERNAL_BOOK_COLUMNS } = opts;
+    const { studentId = null, startDate = null, endDate = null, filterGrade = null, filterClass = null, onlyActive = false, select = EXTERNAL_BOOK_COLUMNS } = opts;
     const PAGE_SIZE = 1000;
     const all = [];
     let from = 0;
@@ -2345,6 +2345,10 @@ async function fetchExternalBooks(schoolId, opts = {}) {
         if (endDate) q = q.lte('read_date', endDate);
         if (filterGrade && filterGrade !== 'ALL') q = q.eq('students.grade', filterGrade);
         if (filterClass && filterClass !== 'ALL') q = q.eq('students.class_name', filterClass);
+        if (onlyActive) {
+            q = q.eq('students.is_active', true)
+                .or(`grade.is.null,grade.neq.${GRADUATE_GRADE}`, { referencedTable: 'students' });
+        }
         q = q.order('read_date', { ascending: false }).order('id', { ascending: true }).range(from, from + PAGE_SIZE - 1);
         const { data, error } = await q;
         if (error) throw error;
@@ -2714,7 +2718,7 @@ exports.computeReadPages = computeReadPages;
 // ==========================================
 exports.getReport = async (req, res) => {
     try {
-        const { schoolCode, schoolPass, filterGrade, filterClass, filterMonth, academicYear: reqYear } = req.body;
+        const { schoolCode, schoolPass, filterGrade, filterClass, filterMonth, academicYear: reqYear, activeOnly } = req.body;
         // getSchoolAuth ile yetki/okul kapsamı alınır (akademik yıl DB'den değil takvimden gelir)
         const auth = await getSchoolAuth(schoolCode, schoolPass);
         if (!auth) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
@@ -2723,6 +2727,20 @@ exports.getReport = async (req, res) => {
         if (auth.role === 'duty') {
             return res.json({ status: 'success', data: [], hidden: true });
         }
+
+        // Yıl doğrulaması (yalnızca burada): alan HİÇ yoksa (undefined/null/boş) güncel yıl; alan varsa
+        // ardışık "YYYY-YYYY" olmalı ve gelecek bir yıl olmamalı — aksi halde sessizce düşmek yerine hata.
+        const yearProvided = !(reqYear === undefined || reqYear === null || reqYear === '');
+        if (yearProvided) {
+            const reqRange = typeof reqYear === 'string' ? getAcademicYearRange(reqYear) : null;
+            const curRange = getAcademicYearRange(getCurrentAcademicYear());
+            if (!reqRange || reqRange.startDate > curRange.startDate) {
+                return res.json({ status: 'error', message: 'Geçersiz akademik yıl.' });
+            }
+        }
+        const resolvedYear = yearProvided ? reqYear : getCurrentAcademicYear();
+        // activeOnly yalnızca kesin true ise: arşivli (is_active=false) ve Mezun (grade 13) öğrenciler elenir.
+        const onlyActive = activeOnly === true;
 
         const schoolId = auth.id;
         const settings = auth.settings || {};
@@ -2737,7 +2755,7 @@ exports.getReport = async (req, res) => {
         const allowedScopeKeys = scopeIsAll ? null : new Set(effectiveClasses.map(classScopeKeyFromCombo).filter(Boolean));
 
         // Yıl kaynağı: istekte geçerli bir yıl varsa o; yoksa/bozuksa takvimden mevcut yıl.
-        const { startDate, endDate } = getAcademicYearDates(reqYear);
+        const { startDate, endDate } = getAcademicYearDates(resolvedYear);
 
         // YENİ: Bir kitap artık İADE EDİLDİĞİ aya/döneme/eğitim yılına sayılıyor (borrow_date değil).
         // return_date timestamptz olduğu için pencere sınırları Türkiye saatine (+03:00, DST yok)
@@ -2747,13 +2765,17 @@ exports.getReport = async (req, res) => {
 
         // Sadece teslim edilmiş kitapları, öğrenci ve kitap bilgileriyle getir
         let query = supabase.from('transactions')
-            .select('id, return_date, reading_status, pages_read, students!inner(student_no, full_name, class_name, grade), books!inner(book_name, page_count)')
+            .select('id, return_date, reading_status, pages_read, students!inner(student_no, full_name, class_name, grade, is_active), books!inner(book_name, page_count)')
             .eq('school_id', schoolId).eq('status', 'returned')
             .gte('return_date', startDateTimeIst)
             .lte('return_date', endDateTimeIst);
 
         if (filterGrade && filterGrade !== 'ALL') query = query.eq('students.grade', filterGrade);
         if (filterClass && filterClass !== 'ALL') query = query.eq('students.class_name', filterClass);
+        if (onlyActive) {
+            query = query.eq('students.is_active', true)
+                .or(`grade.is.null,grade.neq.${GRADUATE_GRADE}`, { referencedTable: 'students' }); // grade NULL korunur
+        }
 
         const { data: transactions, error } = await query;
         if (error) throw error; // KRİTİK: Supabase veritabanı hatalarını try/catch bloğuna düşürür
@@ -2777,7 +2799,7 @@ exports.getReport = async (req, res) => {
                 const sNo = t.students.student_no;
                 if (!acc[sNo]) {
                     const cName = t.students.grade ? `${t.students.grade}/${t.students.class_name}` : t.students.class_name;
-                    acc[sNo] = { no: sNo, name: t.students.full_name, className: cName, totalPage: 0, books: [] };
+                    acc[sNo] = { no: sNo, name: t.students.full_name, className: cName, archived: t.students.is_active === false, totalPage: 0, books: [] };
                     // YENİ: Bu sayaçlar yalnızca ayar AÇIKKEN eklenir; kapalıyken yanıt şekli harfiyen eskisi gibi kalır.
                     if (trackReading) {
                         acc[sNo].readCount = 0; acc[sNo].partialCount = 0; acc[sNo].notReadCount = 0; acc[sNo].unspecifiedCount = 0;
@@ -2815,8 +2837,8 @@ exports.getReport = async (req, res) => {
         // YENİ: Okul dışı (dış) kitaplar — computeReadPages'e hiç girmez; her kayıt TAM kitap/TAM sayfa
         // sayılır ve okuma durumu (beyan) ayarından bağımsızdır. Ay/yıl filtresi read_date'e göre.
         const externalRows = await fetchExternalBooks(schoolId, {
-            startDate, endDate, filterGrade, filterClass,
-            select: 'id, book_name, author, category, page_count, read_date, students!inner(student_no, full_name, class_name, grade)'
+            startDate, endDate, filterGrade, filterClass, onlyActive,
+            select: 'id, book_name, author, category, page_count, read_date, students!inner(student_no, full_name, class_name, grade, is_active)'
         });
         for (const e of externalRows) {
             if (!scopeIsAll && !allowedScopeKeys.has(classScopeKey(e.students.grade, e.students.class_name))) continue;
@@ -2826,7 +2848,7 @@ exports.getReport = async (req, res) => {
             const sNo = e.students.student_no;
             if (!reportData[sNo]) {
                 const cName = e.students.grade ? `${e.students.grade}/${e.students.class_name}` : e.students.class_name;
-                reportData[sNo] = { no: sNo, name: e.students.full_name, className: cName, totalPage: 0, books: [] };
+                reportData[sNo] = { no: sNo, name: e.students.full_name, className: cName, archived: e.students.is_active === false, totalPage: 0, books: [] };
                 if (trackReading) {
                     reportData[sNo].readCount = 0; reportData[sNo].partialCount = 0; reportData[sNo].notReadCount = 0; reportData[sNo].unspecifiedCount = 0;
                 }
@@ -2852,9 +2874,61 @@ exports.getReport = async (req, res) => {
         }
 
         let sortedReport = Object.values(reportData).sort((a, b) => b.totalPage - a.totalPage);
-        res.json({ status: 'success', data: sortedReport });
+        res.json({ status: 'success', data: sortedReport, academicYear: resolvedYear });
 
     } catch (error) { res.status(500).json({ status: 'error', message: 'Sunucu Hatası: ' + (error.message || JSON.stringify(error) || error) }); }
+};
+
+// ==========================================
+// Rapor Al yıl seçici verisi: okulun kayıtlarındaki en eski akademik yıldan güncel yıla kadar.
+// İki küçük paralel sorgu (limit 1): iade edilmiş en eski return_date ve en eski okul dışı read_date.
+// Yıl hesabı tamamen src/utils/academicYear.js ile yapılır (İstanbul takvim günü).
+// ==========================================
+exports.getReportYears = async (req, res) => {
+    try {
+        const { schoolCode, schoolPass } = req.body;
+        const auth = await getSchoolAuth(schoolCode, schoolPass);
+        if (!auth) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
+
+        if (auth.role === 'duty') {
+            return res.json({ status: 'success', data: [], hidden: true });
+        }
+
+        const schoolId = auth.id;
+        const current = getCurrentAcademicYear();
+        const currentStart = Number(current.slice(0, 4));
+
+        const [txRes, extRes] = await Promise.all([
+            supabase.from('transactions').select('return_date')
+                .eq('school_id', schoolId).eq('status', 'returned').not('return_date', 'is', null)
+                .order('return_date', { ascending: true }).limit(1),
+            supabase.from('external_books').select('read_date')
+                .eq('school_id', schoolId).not('read_date', 'is', null)
+                .order('read_date', { ascending: true }).limit(1)
+        ]);
+        if (txRes.error) throw txRes.error;
+        if (extRes.error) throw extRes.error;
+
+        // Her iki kaydı da akademik yılın BAŞLANGIÇ yılına çevir (return_date timestamptz → İstanbul günü;
+        // read_date DATE → o günün öğlesi, İstanbul saatiyle).
+        const startYears = [];
+        const txDate = txRes.data && txRes.data[0] && txRes.data[0].return_date;
+        if (txDate) startYears.push(Number(getCurrentAcademicYear(new Date(txDate)).slice(0, 4)));
+        const extDate = extRes.data && extRes.data[0] && extRes.data[0].read_date;
+        if (extDate && isValidIsoDate(String(extDate))) {
+            startYears.push(Number(getCurrentAcademicYear(new Date(`${extDate}T12:00:00+03:00`)).slice(0, 4)));
+        }
+
+        // Bozuk/uç değerlere karşı: en eski yıl 2000'den küçük olamaz ve güncelden büyük olamaz.
+        let oldest = startYears.length ? Math.min(...startYears) : currentStart;
+        oldest = Math.min(Math.max(oldest, 2000), currentStart);
+
+        const data = [];
+        for (let y = currentStart; y >= oldest; y--) data.push(`${y}-${y + 1}`);
+        return res.json({ status: 'success', data, current });
+    } catch (error) {
+        res.status(500).json({ status: 'error', message: 'Sunucu Hatası: ' + (error.message || JSON.stringify(error) || error) });
+    }
 };
 
 // --- YENİ EKLENEN: Emanet Raporu Controller ---

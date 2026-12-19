@@ -27,6 +27,7 @@ router.post('/stats', libraryController.stats);
 router.post('/statDetails', libraryController.statDetails);
 router.post('/overdue', libraryController.overdue);
 router.post('/getReport', libraryController.getReport);
+router.post('/getReportYears', libraryController.getReportYears);
 router.post('/getBorrowedReport', libraryController.getBorrowedReport);
 
 //  Kitap ve Emanet İşlemleri 

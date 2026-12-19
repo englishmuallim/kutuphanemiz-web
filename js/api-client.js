@@ -1467,6 +1467,32 @@ function closeStudentEditModal() {
     if (document.getElementById('editS_class')) document.getElementById('editS_class').value = '';
 }
 
+// Rapor Al formu açıldığında yıl seçiciyi doldurur. Yıl listesi/hesabı sunucudan gelir
+// (istemcide yıl hesabı yok). Hata olursa seçici boş kalır: getReport hiç academicYear
+// göndermez, sunucu güncel yılı kullanır.
+async function loadReportYears() {
+    const yearSelect = document.getElementById("reportYear");
+    if (!yearSelect) return;
+    const previous = yearSelect.value; // forma yeniden girişte varsa mevcut seçim korunur
+    try {
+        const response = await fetch('/api/getReportYears', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...ktAuthFields() })
+        });
+        const r = await response.json();
+        if (r.status !== 'success' || !Array.isArray(r.data) || r.data.length === 0) return;
+        yearSelect.innerHTML = '';
+        r.data.forEach(y => {
+            const opt = document.createElement('option');
+            opt.value = y;
+            opt.textContent = y;
+            yearSelect.appendChild(opt);
+        });
+        yearSelect.value = r.data.includes(previous) ? previous : (r.current || r.data[0]);
+        yearSelect.dataset.current = r.current || '';
+    } catch (e) { /* sessizce: seçici boş kalır, sunucu güncel yılı kullanır */ }
+}
+
 async function getReport() {
     const grdSelect = document.getElementById("reportGrade");
     const clsSelect = document.getElementById("reportClass");
@@ -1483,6 +1509,11 @@ async function getReport() {
     const cls = clsSelect.value;
     const mon = monSelect.value;
 
+    // Yıl seçici boşsa (yüklenemediyse) alan HİÇ gönderilmez; sunucu güncel yılı kullanır.
+    const yearSelect = document.getElementById("reportYear");
+    const selectedYear = yearSelect ? yearSelect.value : '';
+    const currentYear = yearSelect ? (yearSelect.dataset.current || '') : '';
+
     const resDiv = document.getElementById("report-result");
     const printBtn = document.getElementById("printBtn"); // YENİ EKLENDİ
 
@@ -1497,9 +1528,14 @@ async function getReport() {
     try {
         const res = await fetch('/api/getReport', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...ktAuthFields(), filterGrade: grd, filterClass: cls, filterMonth: mon })
+            body: JSON.stringify({ ...ktAuthFields(), filterGrade: grd, filterClass: cls, filterMonth: mon, ...(selectedYear ? { academicYear: selectedYear } : {}) })
         });
         const r = await res.json();
+        if (r.status === 'error') {
+            resDiv.innerHTML = '';
+            Swal.fire({ icon: 'error', title: 'Hata', text: r.message || 'Rapor alınamadı.' });
+            return;
+        }
         if (r.status === 'success') {
             if (r.data.length === 0) { resDiv.innerHTML = '<div style="text-align:center; color:red;">Kayıt yok.</div>'; return; }
 
@@ -1521,16 +1557,19 @@ async function getReport() {
                 titleClass = `${gradeNum}/${clsText} SINIFI`;
             }
 
-            let titleMonth = mon === 'ALL' ? 'TÜM ZAMANLAR' :
+            let titleMonth = mon === 'ALL' ? 'TÜM YIL' :
                 (mon === 'TERM1' || mon === 'TERM2') ? monText.toLocaleUpperCase('tr-TR') :
                     `${monText.toLocaleUpperCase('tr-TR')} AYI`;
-            let reportTitle = `${titleClass} ${titleMonth} OKUMA RAPORU`;
+            const reportYear = r.academicYear || selectedYear || '';
+            let reportTitle = `${titleClass}${reportYear ? ' ' + ktEscapeHtml(reportYear) : ''} ${titleMonth} OKUMA RAPORU`;
+            const isPastYear = !!reportYear && !!currentYear && reportYear < currentYear;
 
 
             let html = `
             <div style="text-align:center; margin-bottom:20px; padding-bottom:10px; border-bottom:2px solid #274ae4; page-break-after: avoid;">
                 <h2 style="margin:0; font-size:1.3rem; color:#1f2937;">${reportTitle}</h2>
             </div>
+            ${isPastYear ? '<div style="text-align:center; color:#6b7280; font-size:0.8rem; margin-bottom:10px;">Geçmiş yıl raporlarında öğrencilerin sınıf bilgisi bugünkü sınıfı gösterir.</div>' : ''}
             <div style="font-weight:bold; margin-bottom:10px;">Sonuçlar (${r.data.length} Öğrenci): <span style="font-size:0.8rem; font-weight:normal; color:#6b7280; display:inline-block;" class="hide-on-print">(Detaylar için tıklayın)</span></div>`;
 
             // YENİ (Faz B): 50 sınırı aşılırsa not — yazdırma çıktısında da görünsün (hide-on-print YOK)
@@ -1586,11 +1625,14 @@ async function getReport() {
                     summaryLine = `<div style="font-size:0.75rem; color:#6b7280; margin-top:2px;">✅ ${item.readCount} · 📖 ${item.partialCount} · ❌ ${item.notReadCount} · <span style="color:#9ca3af;">belirtilmedi ${item.unspecifiedCount}</span>${item.externalCount > 0 ? ` · 🏫 ${Number(item.externalCount)}` : ''}</div>`;
                 }
 
-                html += `<div class="report-item" data-student-no="${item.no}" onclick="this.classList.toggle('active')">
+                // Arşiv numarası eki (son 4 hane, yalnızca /20\d\d$/ ise) yalnızca GÖRÜNÜMDE gizlenir; ham numara korunur.
+                const displayNo = (item.archived && /20\d\d$/.test(String(item.no))) ? String(item.no).slice(0, -4) : String(item.no);
+
+                html += `<div class="report-item" data-student-no="${ktEscapeHtml(item.no)}" onclick="this.classList.toggle('active')">
                     <div class="report-header-row">
                         <div style="display:flex; align-items:center; gap:10px;">
                             <div class="rank-circle">${index + 1}</div>
-                            <div><div style="font-weight:bold; color:#1f2937;">${item.name}</div><div style="font-size:0.8rem; color:#6b7280;">${item.className} • No: ${item.no}</div></div>
+                            <div><div style="font-weight:bold; color:#1f2937;">${ktEscapeHtml(item.name)}${item.archived ? ' <span style="margin-left:4px; padding:1px 6px; border-radius:8px; background:#e5e7eb; color:#4b5563; font-size:0.7rem; font-weight:bold;">Arşiv</span>' : ''}</div><div style="font-size:0.8rem; color:#6b7280;">${ktEscapeHtml(item.className)} • No: ${ktEscapeHtml(displayNo)}</div></div>
                         </div>
                         <div style="font-weight:bold; color:#4f46e5; text-align:right;">${item.totalPage} syf <br><span style="font-size:0.7rem; color:#9ca3af;">▼ Detay</span>${summaryLine}</div>
                     </div>
@@ -1891,7 +1933,7 @@ async function getLeaderboard() {
     try {
         const response = await fetch('/api/getReport', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...ktAuthFields(), filterGrade: 'ALL', filterClass: 'ALL', filterMonth: 'ALL' })
+            body: JSON.stringify({ ...ktAuthFields(), filterGrade: 'ALL', filterClass: 'ALL', filterMonth: 'ALL', activeOnly: true })
         });
         const result = await response.json();
         if (result.status === 'success') {

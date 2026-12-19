@@ -413,6 +413,8 @@ function showYonetimForm(type) {
         if (typeof loadLogs === 'function') loadLogs();
     } else if (type === 'teachers') {
         if (typeof loadTeachersList === 'function') loadTeachersList();
+    } else if (type === 'report') {
+        if (typeof loadReportYears === 'function') loadReportYears();
     }
 }
 
