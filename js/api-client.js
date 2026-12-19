@@ -2197,56 +2197,114 @@ async function saveAcademicYear() {
     }
 }
 
-// YENİ: Sınıf Atlatma (Yıl Sonu Toplu Terfi/Mezuniyet)
-async function startClassPromotion() {
-    const { value: confirmationText, isConfirmed } = await Swal.fire({
-        icon: 'warning',
-        title: 'Sınıfları Atlat',
-        html: `
-            <div style="text-align:left; font-size:0.9rem; color:#374151;">
-                <p>Bu işlem <b>geri alınamaz</b>:</p>
-                <ul style="margin:8px 0; padding-left:20px;">
-                    <li>Okul türünüzün en üst kademesindeki tüm aktif öğrenciler <b>mezun/arşiv</b> edilecek (varsa önce Mezun kademesine geçecek, sonraki atlatmada Mezun'dan arşivlenecek).</li>
-                    <li>Diğer tüm aktif öğrencilerin sınıfı <b>bir üst sınıfa</b> geçirilecek.</li>
-                </ul>
-                <p>Devam etmek için aşağıya büyük harflerle <b>ONAYLIYORUM</b> yazın.</p>
-            </div>
-        `,
-        input: 'text',
-        inputPlaceholder: 'ONAYLIYORUM',
-        showCancelButton: true,
-        confirmButtonText: 'Devam Et',
-        cancelButtonText: 'Vazgeç',
-        confirmButtonColor: '#dc2626',
-        inputValidator: (value) => {
-            if (value !== 'ONAYLIYORUM') {
-                return 'Devam etmek için büyük harflerle tam olarak "ONAYLIYORUM" yazmalısınız.';
-            }
-        }
-    });
-
-    if (!isConfirmed || confirmationText !== 'ONAYLIYORUM') return;
-
-    requestClassPromotion(false);
+// Sunucudan gelen metin/sayıların HTML'e güvenle basılması için kaçışlama.
+function escapeHtmlPromo(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 }
 
-async function requestClassPromotion(force) {
+// Sınıf atlatma akışı sürerken ikinci bir akışın başlamasını engeller (çift tıklama).
+let classPromotionInFlight = false;
+
+// Sınıf Atlatma (Yıl Sonu Toplu Terfi/Mezuniyet): önce salt-okunur önizleme, sonra onay, sonra işlem.
+async function startClassPromotion() {
+    if (classPromotionInFlight) return;
+    classPromotionInFlight = true;
+    try {
+        Swal.fire({ title: 'Önizleme hazırlanıyor...', didOpen: () => Swal.showLoading(), allowOutsideClick: false });
+
+        let preview;
+        try {
+            const res = await fetch('/api/promoteStudentsPreview', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ...ktAuthFields() })
+            });
+            preview = await res.json();
+        } catch (error) {
+            Swal.fire({ icon: 'error', title: 'Bağlantı Hatası', text: 'Sunucuya ulaşılamadı.' });
+            return;
+        }
+
+        if (!preview || !preview.success) {
+            Swal.fire({ icon: 'error', title: 'Hata', text: (preview && preview.message) || 'Önizleme alınamadı.' });
+            return;
+        }
+
+        const e = escapeHtmlPromo;
+        const gradeLabels = Array.isArray(preview.archivedGradeLabels) ? preview.archivedGradeLabels.map(e).join(', ') : '';
+        const moveToGraduate = Number(preview.moveToGraduateCount) > 0
+            ? ` (<b>${e(preview.moveToGraduateCount)}</b>'i Mezun kademesine)` : '';
+        const warning = preview.alreadyPromoted
+            ? `<div style="background:#fef3c7; border:1px solid #f59e0b; color:#92400e; padding:8px 10px; border-radius:6px; margin:8px 0;">⚠️ Bu okul için bu yıl sınıf atlatma zaten yapılmış görünüyor.</div>`
+            : '';
+        const skipLine = Number(preview.skipCount) > 0
+            ? `<li><b>${e(preview.skipCount)}</b> öğrenciye dokunulmayacak (sınıf bilgisi okul türü için geçersiz)</li>` : '';
+
+        const { value: confirmationText, isConfirmed } = await Swal.fire({
+            icon: 'warning',
+            title: 'Sınıfları Atlat',
+            html: `
+                <div style="text-align:left; font-size:0.9rem; color:#374151;">
+                    <p>Kapanan yıl: <b>${e(preview.closingYear)}</b>, arşiv numarası eki: <b>${e(preview.graduationYear)}</b></p>
+                    ${warning}
+                    <ul style="margin:8px 0; padding-left:20px;">
+                        <li><b>${e(preview.promoteCount)}</b> öğrenci üst sınıfa geçecek${moveToGraduate}</li>
+                        <li><b>${e(preview.archiveCount)}</b> öğrenci arşivlenecek${gradeLabels ? ` (${gradeLabels})` : ''}</li>
+                        ${skipLine}
+                    </ul>
+                    <p>Bu işlem <b>geri alınamaz</b>. Devam etmek için aşağıya büyük harflerle <b>ONAYLIYORUM</b> yazın.</p>
+                </div>
+            `,
+            input: 'text',
+            inputPlaceholder: 'ONAYLIYORUM',
+            showCancelButton: true,
+            confirmButtonText: 'Devam Et',
+            cancelButtonText: 'Vazgeç',
+            confirmButtonColor: '#dc2626',
+            allowOutsideClick: false,
+            inputValidator: (value) => {
+                if (value !== 'ONAYLIYORUM') {
+                    return 'Devam etmek için büyük harflerle tam olarak "ONAYLIYORUM" yazmalısınız.';
+                }
+            }
+        });
+
+        if (!isConfirmed || confirmationText !== 'ONAYLIYORUM') return;
+
+        await requestClassPromotion(false, preview.closingYear);
+    } finally {
+        classPromotionInFlight = false;
+    }
+}
+
+async function requestClassPromotion(force, confirmedClosingYear) {
     Swal.fire({ title: 'İşleniyor...', html: 'Öğrenciler güncelleniyor, lütfen bekleyin...', didOpen: () => Swal.showLoading(), allowOutsideClick: false });
 
     try {
         const res = await fetch('/api/promoteAllStudents', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...ktAuthFields(), force: !!force })
+            body: JSON.stringify({ ...ktAuthFields(), force: !!force, confirmedClosingYear })
         });
         const result = await res.json();
 
+        if (res.status === 409) {
+            Swal.fire({ icon: 'warning', title: 'Önizleme güncel değil', text: 'Önizleme güncel değil, işlemi yeniden başlatın.' });
+            return;
+        }
+
         if (result.success) {
+            const e = escapeHtmlPromo;
             Swal.fire({
                 icon: 'success',
                 title: 'Sınıflar Atlatıldı',
-                html: `<div><b>${result.promotedCount}</b> öğrenci üst sınıfa geçirildi.</div><div><b>${result.graduatedCount}</b> öğrenci mezun/arşiv edildi.</div>` +
-                    (result.skippedCount > 0 ? `<div style="color:#b45309; margin-top:6px;"><b>${result.skippedCount}</b> öğrencinin sınıf bilgisi okul türü için geçersiz olduğundan dokunulmadı.</div>` : '')
+                html: `<div><b>${e(result.promotedCount)}</b> öğrenci üst sınıfa geçirildi.</div><div><b>${e(result.graduatedCount)}</b> öğrenci mezun/arşiv edildi.</div>` +
+                    (result.skippedCount > 0 ? `<div style="color:#b45309; margin-top:6px;"><b>${e(result.skippedCount)}</b> öğrencinin sınıf bilgisi okul türü için geçersiz olduğundan dokunulmadı.</div>` : '')
             });
             if (typeof getStats === 'function') getStats();
             return;
@@ -2260,10 +2318,11 @@ async function requestClassPromotion(force) {
                 showCancelButton: true,
                 confirmButtonText: 'Evet, yine de devam et',
                 cancelButtonText: 'Vazgeç',
-                confirmButtonColor: '#dc2626'
+                confirmButtonColor: '#dc2626',
+                allowOutsideClick: false
             });
             if (confirmAgain.isConfirmed) {
-                requestClassPromotion(true);
+                await requestClassPromotion(true, confirmedClosingYear);
             }
             return;
         }

@@ -1,7 +1,7 @@
 const crypto = require('crypto');
 const supabase = require('../api/supabase');
-const { normalizeTurkishText, buildGraduatedStudentNo, buildStudentSearchOrFilter, classTeacherOfToKtFormat, classScopeKey, classScopeKeyFromCombo, getSchoolTypeInfo, getPromotionAction } = require('../utils/studentUtils');
-const { getCurrentAcademicYear, getAcademicYearRange } = require('../utils/academicYear');
+const { normalizeTurkishText, buildGraduatedStudentNo, buildStudentSearchOrFilter, classTeacherOfToKtFormat, classScopeKey, classScopeKeyFromCombo, getSchoolTypeInfo, getPromotionAction, gradeLabel, GRADUATE_GRADE } = require('../utils/studentUtils');
+const { getCurrentAcademicYear, getClosingAcademicYear, getAcademicYearEndYear, getAcademicYearRange } = require('../utils/academicYear');
 const { createSignedPhotoUrlMap } = require('../utils/photoStorage');
 const { hashPassword, verifyPassword, isHashed } = require('../utils/passwordHash');
 const {
@@ -3786,80 +3786,145 @@ exports.updateAcademicYear = async (req, res) => {
 // ==========================================
 // YENİ: SINIF ATLATMA (YIL SONU TOPLU TERFİ/MEZUNİYET)
 // ==========================================
-exports.promoteAllStudents = async (req, res) => {
+// "Kapanan yıl" takvimden hesaplanır (schools.active_academic_year KULLANILMAZ): İstanbul takvim
+// yılı - 1 başlangıçlı yıl, aydan bağımsız. Mezun eki = kapanan yılın BİTİŞ yılı.
+
+/**
+ * SAF OKUMA. Okulun aktif öğrencilerini (sayfalı) çekip okul türüne göre sınıflandırır.
+ * Önizleme ucu ve gerçek atlatma AYNI planı kullanır; bu fonksiyon hiçbir yazma yapmaz.
+ * Tanınmayan okul türünde { unknownType: true } döner (çağıran hiçbir şeye dokunmamalı).
+ */
+async function buildPromotionPlan(auth, closingYear) {
+    const typeInfo = getSchoolTypeInfo(auth.schoolType);
+    if (!typeInfo) return { unknownType: true };
+
+    // Okuldaki tüm AKTİF öğrencileri sayfalı çek (PostgREST varsayılan satır limitini aşmamak için)
+    const allStudents = [];
+    const PAGE_SIZE = 1000;
+    let from = 0;
+    while (true) {
+        const { data: page, error: pageError } = await supabase
+            .from('students')
+            .select('id, student_no, grade')
+            .eq('school_id', auth.id)
+            .eq('is_active', true)
+            .range(from, from + PAGE_SIZE - 1);
+        if (pageError) throw pageError;
+        if (!page || page.length === 0) break;
+        allStudents.push(...page);
+        if (page.length < PAGE_SIZE) break;
+        from += PAGE_SIZE;
+    }
+
+    const toGraduate = [];
+    const toPromote = [];
+    let skippedCount = 0;
+
+    allStudents.forEach(student => {
+        // Okul türünün tanımlı kademe listesine göre: archive (mezun/arşiv) | promote (üst
+        // kademe/Mezun'a geçiş) | skip (türün kademe listesine uymayan bozuk/tutarsız veri —
+        // dokunulmaz, sayılır).
+        const result = getPromotionAction(auth.schoolType, student.grade);
+        if (!result || result.action === 'skip') {
+            skippedCount += 1;
+            return;
+        }
+
+        if (result.action === 'archive') {
+            toGraduate.push({ id: student.id, student_no: buildGraduatedStudentNo(student.student_no, closingYear) });
+        } else {
+            toPromote.push({ id: student.id, grade: String(result.targetGrade) });
+        }
+    });
+
+    const moveToGraduateCount = toPromote.filter(item => Number(item.grade) === GRADUATE_GRADE).length;
+    return { typeInfo, toGraduate, toPromote, skippedCount, moveToGraduateCount };
+}
+
+// Yönetici + tanınan okul türü kontrolü (iki uçta ortak). Başarısızsa yanıtı yazar, null döner.
+function requirePromotionAdmin(auth, res) {
+    if (!(auth.role === 'admin' || auth.app_roles?.kutuphanemiz?.role === 'admin')) {
+        res.json({ success: false, message: 'Bu işlem için yönetici yetkisi gereklidir.' });
+        return false;
+    }
+    // Tanınmayan okul türünde HİÇBİR öğrenciye dokunmadan dur.
+    if (!getSchoolTypeInfo(auth.schoolType)) {
+        console.error(`[school_type] Tanınmayan okul türü — sınıf atlatma durduruldu. schoolId=${auth.id} schoolType=${JSON.stringify(auth.schoolType)}`);
+        res.json({ success: false, message: 'Okul türünüz tanınamadı, lütfen yönetici ile iletişime geçin.' });
+        return false;
+    }
+    return true;
+}
+
+// SALT-OKUNUR önizleme. Bu fonksiyonda HİÇBİR yazma çağrısı (update/insert/delete/upsert) yoktur.
+exports.promoteStudentsPreview = async (req, res) => {
     try {
-        const { schoolCode, schoolPass, force } = req.body;
+        res.set('Cache-Control', 'no-store');
+        const { schoolCode, schoolPass } = req.body;
         const auth = await getSchoolAuth(schoolCode, schoolPass);
         if (!auth) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
+        if (!requirePromotionAdmin(auth, res)) return;
 
-        if (!(auth.role === 'admin' || auth.app_roles?.kutuphanemiz?.role === 'admin')) {
-            return res.json({ success: false, message: 'Bu işlem için yönetici yetkisi gereklidir.' });
-        }
-
-        // Tanınmayan okul türünde HİÇBİR öğrenciye dokunmadan dur.
-        if (!getSchoolTypeInfo(auth.schoolType)) {
-            console.error(`[school_type] Tanınmayan okul türü — sınıf atlatma durduruldu. schoolId=${auth.id} schoolType=${JSON.stringify(auth.schoolType)}`);
-            return res.json({ success: false, message: 'Okul türünüz tanınamadı, lütfen yönetici ile iletişime geçin.' });
-        }
+        const closingYear = getClosingAcademicYear();
+        const graduationYear = getAcademicYearEndYear(closingYear);
 
         const { data: school, error: schoolError } = await supabase
             .from('schools')
-            .select('active_academic_year, last_promotion_academic_year')
+            .select('last_promotion_academic_year')
             .eq('id', auth.id)
             .single();
         if (schoolError) throw schoolError;
 
-        const activeYear = school?.active_academic_year;
-        if (!activeYear) {
-            return res.json({ success: false, message: 'Önce Ayarlar sayfasından Aktif Akademik Yıl seçilmeli.' });
+        const plan = await buildPromotionPlan(auth, closingYear);
+        const archivedGrade = plan.typeInfo.hasGraduate ? GRADUATE_GRADE : plan.typeInfo.lastAcademicGrade;
+
+        return res.json({
+            success: true,
+            closingYear,
+            graduationYear,
+            alreadyPromoted: school?.last_promotion_academic_year === closingYear,
+            archiveCount: plan.toGraduate.length,
+            promoteCount: plan.toPromote.length,
+            moveToGraduateCount: plan.moveToGraduateCount,
+            skipCount: plan.skippedCount,
+            archivedGradeLabels: [gradeLabel(archivedGrade)]
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+exports.promoteAllStudents = async (req, res) => {
+    try {
+        const { schoolCode, schoolPass, force, confirmedClosingYear } = req.body;
+        const auth = await getSchoolAuth(schoolCode, schoolPass);
+        if (!auth) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
+        if (!requirePromotionAdmin(auth, res)) return;
+
+        const closingYear = getClosingAcademicYear();
+
+        // İstemcinin önizlemede onayladığı kapanan yıl ile sunucunun hesabı BİREBİR eşit olmalı
+        // (eksik/yanlış/eski istemci dahil); değilse hiçbir öğrenciye dokunulmaz.
+        if (confirmedClosingYear !== closingYear) {
+            return res.status(409).json({ success: false, message: 'Önizleme güncel değil, lütfen işlemi yeniden başlatın.' });
         }
 
-        if (school.last_promotion_academic_year === activeYear && force !== true) {
+        const { data: school, error: schoolError } = await supabase
+            .from('schools')
+            .select('last_promotion_academic_year')
+            .eq('id', auth.id)
+            .single();
+        if (schoolError) throw schoolError;
+
+        if (school.last_promotion_academic_year === closingYear && force !== true) {
             return res.json({
                 success: false,
                 requiresConfirmation: true,
-                message: `Bu okul ${activeYear} akademik yılı için sınıf atlatma işlemini zaten yapmış görünüyor. Yine de devam etmek istiyor musunuz?`
+                message: `Bu okul ${closingYear} akademik yılı için sınıf atlatma işlemini zaten yapmış görünüyor. Yine de devam etmek istiyor musunuz?`
             });
         }
 
-        // Okuldaki tüm AKTİF öğrencileri sayfalı çek (PostgREST varsayılan satır limitini aşmamak için)
-        const allStudents = [];
-        const PAGE_SIZE = 1000;
-        let from = 0;
-        while (true) {
-            const { data: page, error: pageError } = await supabase
-                .from('students')
-                .select('id, student_no, grade')
-                .eq('school_id', auth.id)
-                .eq('is_active', true)
-                .range(from, from + PAGE_SIZE - 1);
-            if (pageError) throw pageError;
-            if (!page || page.length === 0) break;
-            allStudents.push(...page);
-            if (page.length < PAGE_SIZE) break;
-            from += PAGE_SIZE;
-        }
-
-        const toGraduate = [];
-        const toPromote = [];
-        let skippedCount = 0;
-
-        allStudents.forEach(student => {
-            // Okul türünün tanımlı kademe listesine göre: archive (mezun/arşiv) | promote (üst
-            // kademe/Mezun'a geçiş) | skip (türün kademe listesine uymayan bozuk/tutarsız veri —
-            // dokunulmaz, sayılır).
-            const result = getPromotionAction(auth.schoolType, student.grade);
-            if (!result || result.action === 'skip') {
-                skippedCount += 1;
-                return;
-            }
-
-            if (result.action === 'archive') {
-                toGraduate.push({ id: student.id, student_no: buildGraduatedStudentNo(student.student_no, activeYear) });
-            } else {
-                toPromote.push({ id: student.id, grade: String(result.targetGrade) });
-            }
-        });
+        const { toGraduate, toPromote, skippedCount } = await buildPromotionPlan(auth, closingYear);
 
         if (toGraduate.length > 0) {
             const graduateResults = await Promise.all(toGraduate.map(item =>
@@ -3881,7 +3946,7 @@ exports.promoteAllStudents = async (req, res) => {
         try {
             const { error: markError } = await supabase
                 .from('schools')
-                .update({ last_promotion_academic_year: activeYear })
+                .update({ last_promotion_academic_year: closingYear })
                 .eq('id', auth.id);
             if (markError) console.error('last_promotion_academic_year güncellenemedi:', markError);
         } catch (markCatchError) {
