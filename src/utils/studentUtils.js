@@ -17,12 +17,8 @@ const normalizeTurkishText = (text) => {
         .replace(/ç/g, 'c');
 };
 
-// "2025-2026" -> "2026". Format uymuyorsa/boşsa null döner.
-const getAcademicYearEndYear = (academicYear) => {
-    const parts = String(academicYear ?? '').split('-');
-    if (parts.length !== 2 || !/^\d{4}$/.test(parts[0]) || !/^\d{4}$/.test(parts[1])) return null;
-    return parts[1];
-};
+// "2025-2026" -> "2026". Tek kaynak: ./academicYear.js (davranış ve dışa aktarılan ad aynen korunur).
+const { getAcademicYearEndYear } = require('./academicYear');
 
 // Mezuniyet/arşiv numarası formülü: orijinal numara + akademik yılın bitiş yılı (araya ayraç konmadan).
 // Örn: "130" + "2025-2026" -> "1302026". academicYear formatı geçersizse null döner.
