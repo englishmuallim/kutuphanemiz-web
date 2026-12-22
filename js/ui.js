@@ -1064,15 +1064,15 @@ window.saveBookEdit = async function () {
         condition: document.getElementById('editB_condition').value
     };
 
-    if (!payload.book_name || !payload.barcode) return alert("Kitap Adı ve Barkod zorunludur.");
+    if (!payload.book_name || !payload.barcode) return Swal.fire({ icon: 'warning', title: 'Eksik', text: 'Kitap Adı ve Barkod zorunludur.' });
 
     // Bu fonksiyonu Agent yazacak
     const res = await updateBookAPI(payload);
     if (res.status === 'success') {
-        alert("Kitap başarıyla güncellendi!");
+        Swal.fire({ icon: 'success', title: 'Başarılı', text: 'Kitap başarıyla güncellendi!' });
         closeBookSearchModal();
     } else {
-        alert("Hata: " + res.message);
+        Swal.fire({ icon: 'error', title: 'Hata', text: res.message });
     }
 };
 

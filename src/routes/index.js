@@ -51,7 +51,7 @@ router.post('/students/bulk', libraryController.bulkAddStudents);
 router.post('/updateStudent', libraryController.updateStudent);
 router.post('/searchStudentsAdvanced', libraryController.searchStudentsAdvanced);
 router.post('/updateStudentDetailed', libraryController.updateStudentDetailed);
-router.get('/globalBooks', libraryController.getGlobalBooks);
+router.post('/globalBooks', libraryController.getGlobalBooks);
 router.post('/books/bulk', libraryController.bulkAddBooks);
 router.post('/books/check-barcodes', libraryController.checkBookBarcodes);
 router.post('/books/bulk-delete', libraryController.bulkDeleteBooks);

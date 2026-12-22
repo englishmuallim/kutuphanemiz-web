@@ -489,6 +489,23 @@ exports.isAdmin = (auth) => auth.role === 'admin' || auth.app_roles?.kutuphanemi
 // ve kutuphanemiz.role==='teacher' ise) birebir aynı, iki yerde kopyalanmıyor.
 exports.isTeacher = (auth) => !exports.isAdmin(auth) && (auth.role === 'teacher' || auth.app_roles?.kutuphanemiz?.role === 'teacher');
 
+/** Kitap envanterine yazan uçlar yalnızca yöneticiye açıktır. Değilse 403 yazar, false döner. */
+function requireBookAdmin(auth, res) {
+    if (exports.isAdmin(auth)) return true;
+    res.status(403).json({ status: 'error', message: 'Bu işlem için yetkiniz yok.' });
+    return false;
+}
+
+/** Ödünç/iade akışı öğretmene kapalıdır (yönetici ve nöbetçi açık). Öğretmense 403 yazar, false döner. */
+function rejectTeacher(auth, res) {
+    if (!exports.isTeacher(auth)) return false;
+    res.status(403).json({ status: 'error', message: 'Bu işlem için yetkiniz yok.' });
+    return true;
+}
+
+// "Geri Al" süresi: işlemden sonra en fazla bu kadar.
+const UNDO_WINDOW_MS = 10 * 60 * 1000;
+
 // ==========================================
 // 🏫 ORTAK YARDIMCI: Rapor Sınıf Kapsamı (Etkin Kapsam)
 // ==========================================
@@ -1551,8 +1568,10 @@ exports.getClasses = async (req, res) => {
 exports.addBook = async (req, res) => {
     try {
         const { schoolCode, schoolPass, name, author, page, type, shelf, quantity, condition, barcode, customBarcodeRange } = req.body;
-        const schoolId = await getSchoolId(schoolCode, schoolPass);
-        if (!schoolId) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
+        const auth = await getSchoolAuth(schoolCode, schoolPass);
+        if (!auth) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
+        if (!requireBookAdmin(auth, res)) return;
+        const schoolId = auth.id;
         const loopCount = parseInt(quantity) || 1;
         const trimmedBarcode = String(barcode ?? '').trim();
         const rangeMode = !!customBarcodeRange;
@@ -1645,6 +1664,7 @@ exports.bulkAddBooks = async (req, res) => {
         const { schoolCode, schoolPass, data } = req.body;
         const auth = await getSchoolAuth(schoolCode, schoolPass);
         if (!auth) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
+        if (!requireBookAdmin(auth, res)) return;
 
         const rawItems = Array.isArray(data) ? data : [];
         const cleanedItems = rawItems
@@ -1731,6 +1751,7 @@ exports.checkBookBarcodes = async (req, res) => {
         const { schoolCode, schoolPass, barcodes } = req.body;
         const auth = await getSchoolAuth(schoolCode, schoolPass);
         if (!auth) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
+        if (!requireBookAdmin(auth, res)) return;
 
         const cleanedBarcodes = [...new Set(
             (Array.isArray(barcodes) ? barcodes : [])
@@ -1769,6 +1790,7 @@ exports.bulkDeleteBooks = async (req, res) => {
         const { schoolCode, schoolPass, ids } = req.body;
         const auth = await getSchoolAuth(schoolCode, schoolPass);
         if (!auth) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
+        if (!requireBookAdmin(auth, res)) return;
 
         const idList = (Array.isArray(ids) ? ids : []).filter(Boolean);
         if (idList.length === 0) {
@@ -1778,13 +1800,16 @@ exports.bulkDeleteBooks = async (req, res) => {
         let deletedCount = 0;
         for (let i = 0; i < idList.length; i += BARCODE_CHECK_CHUNK_SIZE) {
             const chunk = idList.slice(i, i + BARCODE_CHECK_CHUNK_SIZE);
-            const { error, count } = await supabase
+            // Yalnızca raftaki kitaplar silinir; emanetteki kitap bu uçtan silinemez.
+            const { data: deletedRows, error } = await supabase
                 .from('books')
-                .delete({ count: 'exact' })
+                .delete()
                 .eq('school_id', auth.id)
-                .in('id', chunk);
+                .eq('status', 'available')
+                .in('id', chunk)
+                .select('id');
             if (error) throw error;
-            deletedCount += count ?? chunk.length;
+            deletedCount += (deletedRows || []).length;
         }
 
         res.json({ status: 'success', deletedCount });
@@ -1846,6 +1871,7 @@ exports.kitapVer = async (req, res) => {
         const { schoolCode, schoolPass, barkod, ogrNo, condition, handlerName } = req.body;
         const auth = await getSchoolAuth(schoolCode, schoolPass);
         if (!auth) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
+        if (rejectTeacher(auth, res)) return;
 
         const validation = await validateKitapVerRequest(auth, { barkod, ogrNo });
         if (!validation.ok) return res.json({ status: 'error', message: validation.message });
@@ -1882,6 +1908,7 @@ exports.kitapVerPreflight = async (req, res) => {
         const { schoolCode, schoolPass, barkod, ogrNo } = req.body;
         const auth = await getSchoolAuth(schoolCode, schoolPass);
         if (!auth) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
+        if (rejectTeacher(auth, res)) return;
 
         const validation = await validateKitapVerRequest(auth, { barkod, ogrNo });
         if (!validation.ok) return res.json({ status: 'error', message: validation.message });
@@ -1983,6 +2010,7 @@ exports.kitapAl = async (req, res) => {
         const { schoolCode, schoolPass, barkod, condition, handlerName } = req.body;
         const auth = await getSchoolAuth(schoolCode, schoolPass);
         if (!auth) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
+        if (rejectTeacher(auth, res)) return;
         const schoolId = auth.id;
         const settings = auth.settings;
 
@@ -3066,29 +3094,42 @@ exports.overdue = async (req, res) => {
 exports.undo = async (req, res) => {
     try {
         const { schoolCode, schoolPass, type, bookCode, studentNo } = req.body;
-        const schoolId = await getSchoolId(schoolCode, schoolPass);
-        if (!schoolId) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
+        const auth = await getSchoolAuth(schoolCode, schoolPass);
+        if (!auth) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
+        if (rejectTeacher(auth, res)) return;
+        const schoolId = auth.id;
+        // Tarih okunamazsa (NaN) da süresi dolmuş sayılır. Sütunlar timestamptz.
+        const isExpired = (value) => !(Date.now() - new Date(value).getTime() <= UNDO_WINDOW_MS);
+        const expired = () => res.json({ status: 'error', message: 'Geri alma süresi doldu (10 dakika).' });
 
-        const { data: book } = await supabase.from('books').select('id').eq('school_id', schoolId).eq('barcode', bookCode).single();
+        const { data: book } = await supabase.from('books').select('id, status').eq('school_id', schoolId).eq('barcode', bookCode).single();
         const { data: student } = await supabase.from('students').select('id').eq('school_id', schoolId).eq('student_no', studentNo).single();
 
         if (!book || !student) return res.json({ status: 'error', message: 'Kitap veya öğrenci bulunamadı.' });
+        const notFound = () => res.json({ status: 'error', message: 'Geri alınacak işlem bulunamadı.' });
 
         if (type === 'ver') {
             // Kitap verme işlemini iptal et: İşlemi sil, kitabı 'available' yap
-            const { data: trans } = await supabase.from('transactions').select('id').eq('book_id', book.id).eq('student_id', student.id).eq('status', 'borrowed').single();
-            if (trans) {
-                await supabase.from('transactions').delete().eq('id', trans.id);
-                await supabase.from('books').update({ status: 'available' }).eq('id', book.id);
-            }
+            const { data: trans } = await supabase.from('transactions').select('id, borrow_date').eq('school_id', auth.id).eq('book_id', book.id).eq('student_id', student.id).eq('status', 'borrowed').single();
+            if (!trans) return notFound();
+            if (isExpired(trans.borrow_date)) return expired();
+            await supabase.from('transactions').delete().eq('id', trans.id).eq('school_id', auth.id);
+            await supabase.from('books').update({ status: 'available' }).eq('id', book.id).eq('school_id', auth.id);
         }
         else if (type === 'al') {
             // Kitap alma işlemini iptal et: En son teslimi bul, tekrar 'borrowed' yap
-            const { data: trans } = await supabase.from('transactions').select('id').eq('book_id', book.id).eq('student_id', student.id).eq('status', 'returned').order('return_date', { ascending: false }).limit(1).single();
-            if (trans) {
-                await supabase.from('transactions').update({ status: 'borrowed', return_date: null, return_condition: null, received_by: null, reading_status: null, pages_read: null, reading_status_by: null, reading_status_at: null }).eq('id', trans.id);
-                await supabase.from('books').update({ status: 'borrowed' }).eq('id', book.id);
+            const { data: trans } = await supabase.from('transactions').select('id, return_date').eq('school_id', auth.id).eq('book_id', book.id).eq('student_id', student.id).eq('status', 'returned').order('return_date', { ascending: false }).limit(1).single();
+            if (!trans) return notFound();
+            if (isExpired(trans.return_date)) return expired();
+            // Kitap bu arada başkasına verildiyse iade geri alınamaz (iki açık ödünç oluşurdu).
+            if (book.status !== 'available') {
+                return res.json({ status: 'error', message: 'Bu kitap şu an başkasında olduğu için iade geri alınamaz.' });
             }
+            await supabase.from('transactions').update({ status: 'borrowed', return_date: null, return_condition: null, received_by: null, reading_status: null, pages_read: null, reading_status_by: null, reading_status_at: null }).eq('id', trans.id).eq('school_id', auth.id);
+            await supabase.from('books').update({ status: 'borrowed' }).eq('id', book.id).eq('school_id', auth.id);
+        }
+        else {
+            return notFound();
         }
         res.json({ status: 'success', message: 'İşlem başarıyla geri alındı.' });
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
@@ -3102,6 +3143,7 @@ exports.setReadingStatus = async (req, res) => {
         const { schoolCode, schoolPass, handlerName, transactionId, readingStatus, pagesRead } = req.body;
         const auth = await getSchoolAuth(schoolCode, schoolPass);
         if (!auth) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
+        if (rejectTeacher(auth, res)) return;
 
         if (auth.settings.track_reading_status !== true) {
             return res.json({ status: 'error', message: 'Okuma durumu takibi bu okulda açık değil.' });
@@ -3182,8 +3224,10 @@ exports.setReadingStatus = async (req, res) => {
 // ==========================================
 exports.getGlobalBooks = async (req, res) => {
     try {
-        // Frontend'den gelen arama terimini alıyoruz (GET veya POST destekli)
-        const query = req.query.q || req.body.q;
+        // Geçerli bilet zorunlu; arama yine tüm okullarda yapılır, yalnızca kitap adı döner.
+        const { schoolCode, schoolPass, q: query } = req.body || {};
+        const auth = await getSchoolAuth(schoolCode, schoolPass);
+        if (!auth) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
 
         // Eğer arama terimi yoksa veya çok kısaysa boş dön (sistemi yorma)
         if (!query || query.trim().length < 2) {
@@ -3631,18 +3675,54 @@ exports.updateBook = async (req, res) => {
         const { schoolCode, schoolPass, id, barcode, book_name, author, publisher, shelf, category, page_count, condition } = req.body;
         const auth = await getSchoolAuth(schoolCode, schoolPass);
         if (!auth) return res.status(401).json({ status: 'error', message: 'Yetkisiz' });
+        if (!requireBookAdmin(auth, res)) return;
 
         if (!id) throw new Error('Güncellenecek kitap ID\'si belirtilmedi.');
-        if (!book_name || !barcode) throw new Error('Kitap Adı ve Barkod zorunludur.');
+        const cleanedBarcode = cleanBarcode(barcode);
+        if (!book_name || !cleanedBarcode) throw new Error('Kitap Adı ve Barkod zorunludur.');
+
+        const pageText = String(page_count ?? '').trim();
+        let pageValue = null;
+        if (pageText !== '') {
+            pageValue = Number(pageText);
+            if (!/^\d+$/.test(pageText) || pageValue < 1 || pageValue > 10000) {
+                return res.json({ status: 'error', message: 'Sayfa sayısı 1 ile 10000 arasında bir tam sayı olmalı.' });
+            }
+        }
+
+        const { data: current, error: currentError } = await supabase.from('books')
+            .select('barcode, status')
+            .eq('id', id)
+            .eq('school_id', auth.id)
+            .maybeSingle();
+        if (currentError) throw currentError;
+        if (!current) return res.json({ status: 'error', message: 'Kitap bulunamadı.' });
+
+        const barcodeChanged = cleanedBarcode !== cleanBarcode(current.barcode);
+        if (barcodeChanged) {
+            if (current.status === 'borrowed') {
+                return res.json({ status: 'error', message: 'Emanette olan kitabın barkodu değiştirilemez.' });
+            }
+            const { data: conflicts, error: conflictError } = await supabase.from('books')
+                .select('book_name')
+                .eq('school_id', auth.id)
+                .eq('barcode', cleanedBarcode)
+                .neq('id', id)
+                .limit(1);
+            if (conflictError) throw conflictError;
+            if (conflicts && conflicts.length > 0) {
+                return res.json({ status: 'error', message: `Bu barkod zaten kayıtlı: ${conflicts[0].book_name}` });
+            }
+        }
 
         const updateData = {
-            barcode,
+            ...(barcodeChanged ? { barcode: cleanedBarcode } : {}),
             book_name,
             author: author || null,
             publisher: publisher || null,
             shelf: shelf || null,
             category: category || null,
-            page_count: page_count ? parseInt(page_count) : null,
+            page_count: pageValue,
             condition: condition || 'Yeni'
         };
 
@@ -3667,7 +3747,7 @@ exports.deleteBook = async (req, res) => {
         const { schoolCode, schoolPass, id } = req.body;
         const auth = await getSchoolAuth(schoolCode, schoolPass);
 
-        if (!auth || auth.role !== 'admin') {
+        if (!auth || !exports.isAdmin(auth)) {
             return res.status(403).json({ status: 'error', message: 'Yetkisiz erişim. Sadece yöneticiler kitap silebilir.' });
         }
 
@@ -3694,7 +3774,7 @@ exports.deleteTeacher = async (req, res) => {
         const { schoolCode, schoolPass, id } = req.body;
         const auth = await getSchoolAuth(schoolCode, schoolPass);
 
-        if (!auth || auth.role !== 'admin') {
+        if (!auth || !exports.isAdmin(auth)) {
             return res.status(403).json({ status: 'error', message: 'Yetkisiz erişim. Sadece yöneticiler öğretmen silebilir.' });
         }
 

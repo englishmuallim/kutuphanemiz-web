@@ -2024,16 +2024,22 @@ async function loadBookSuggestions(query) {
     suggestionTimeout = setTimeout(async () => {
         try {
             // Arama terimini backend'e parametre olarak gönderiyoruz
-            const res = await fetch(`/api/globalBooks?q=${encodeURIComponent(query)}`);
+            const res = await fetch('/api/globalBooks', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ...ktAuthFields(), q: query })
+            });
             const r = await res.json();
 
             if (r.status === 'success') {
                 const datalist = document.getElementById("bookSuggestions");
-                let options = "";
+                // innerHTML ile string birleştirme yok: kitap adı yalnızca option.value'ya atanır.
+                datalist.innerHTML = "";
                 r.data.forEach(book => {
-                    options += `<option value="${book}">`;
+                    const option = document.createElement('option');
+                    option.value = book;
+                    datalist.appendChild(option);
                 });
-                datalist.innerHTML = options;
             }
         } catch (error) {
             console.error("Öneriler yüklenemedi", error);
